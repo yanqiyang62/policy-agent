@@ -1,5 +1,4 @@
 import sys
-import os
 from pathlib import Path
 
 # 如果直接运行此文件，添加项目根目录到路径
