@@ -61,7 +61,6 @@ class GrpoLoss(BaseLoss):
         rewards: torch.Tensor,
         group_ids: torch.Tensor,
         *,
-        mask: Optional[torch.Tensor] = None,
         ref_logprobs: Optional[torch.Tensor] = None,
         kl_values: Optional[torch.Tensor] = None,
         kl_coef: float = 0.0,
@@ -107,20 +106,20 @@ class GrpoLoss(BaseLoss):
             raise ValueError("logprobs and old_logprobs must have the same shape")
         if rewards.ndim != 1 or group_ids.ndim != 1:
             raise ValueError("rewards and group_ids must be [N]")
-        if rewards.shape[0] != logprobs.shape[0] or group_ids.shape[0] != logprobs.shape[0]:
-            raise ValueError("First dimension of logprobs must match rewards and group_ids")
+        if (
+            rewards.shape[0] != logprobs.shape[0]
+            or group_ids.shape[0] != logprobs.shape[0]
+        ):
+            raise ValueError(
+                "First dimension of logprobs must match rewards and group_ids"
+            )
 
         N, T = logprobs.shape
 
-        if mask is None:
-            mask = torch.ones((N, T), dtype=torch.bool, device=logprobs.device)
-        else:
-            if mask.shape != logprobs.shape:
-                raise ValueError("mask must be [N, T] if provided")
-            mask = mask.to(dtype=torch.bool, device=logprobs.device)
-
         # Per-group standardized advantages (detach to avoid gradients via rewards)
-        advantages = self._group_standardized_advantage(rewards.detach(), group_ids, eps=eps)  # [N]
+        advantages = self._group_standardized_advantage(
+            rewards.detach(), group_ids, eps=eps
+        )  # [N]
 
         # PPO-style clipped surrogate at token level
         ratios = torch.exp(logprobs - old_logprobs)  # [N, T]
@@ -129,10 +128,8 @@ class GrpoLoss(BaseLoss):
         clipped = torch.clamp(ratios, 1.0 - clip_coef, 1.0 + clip_coef) * adv_expanded
         surr_token = torch.minimum(unclipped, clipped)
 
-        # Masked mean over tokens -> sequence-level surrogate
-        mask_f = mask.to(logprobs.dtype)
-        token_count = mask_f.sum(dim=1).clamp_min(1.0)
-        surr_seq = (surr_token * mask_f).sum(dim=1) / token_count  # [N]
+        # Simple mean over response tokens -> sequence-level surrogate
+        surr_seq = surr_token.mean(dim=1)  # [N] - all tokens are response tokens
 
         # Group-mean scaling: mean of sequence-level surrogate per group, then mean across groups
         unique_groups = torch.unique(group_ids)
@@ -148,14 +145,18 @@ class GrpoLoss(BaseLoss):
         # KL regularization (optional). Prefer unbiased estimator with ref_logprobs when available.
         if kl_coef > 0.0 and ref_logprobs is not None:
             if ref_logprobs.shape != logprobs.shape:
-                raise ValueError("ref_logprobs must have shape [N, T] matching logprobs")
+                raise ValueError(
+                    "ref_logprobs must have shape [N, T] matching logprobs"
+                )
             delta = ref_logprobs - logprobs  # log π_ref − log π_θ
             kl_tokens = torch.exp(delta) - delta - 1.0
             kl_masked_mean = (kl_tokens * mask_f).sum() / mask_f.sum().clamp_min(1.0)
             kl_loss = kl_coef * kl_masked_mean
         elif kl_coef > 0.0 and kl_values is not None:
             if kl_values.shape != logprobs.shape:
-                raise ValueError("kl_values must have the same shape as logprobs when provided")
+                raise ValueError(
+                    "kl_values must have the same shape as logprobs when provided"
+                )
             kl_masked_mean = (kl_values * mask_f).sum() / mask_f.sum().clamp_min(1.0)
             kl_loss = kl_coef * kl_masked_mean
         else:
@@ -168,8 +169,9 @@ class GrpoLoss(BaseLoss):
             "policy_loss": policy_loss.detach(),
             "kl_loss": kl_loss.detach(),
             "advantages": advantages.detach(),
-            "ratio_mean": (ratios * mask_f).sum().div(mask_f.sum().clamp_min(1.0)).detach(),
+            "ratio_mean": (ratios * mask_f)
+            .sum()
+            .div(mask_f.sum().clamp_min(1.0))
+            .detach(),
             "num_groups": torch.tensor(num_groups, device=logprobs.device),
         }
-
-

@@ -20,6 +20,7 @@ Example JSONL line:
   "metadata": {"lang": "en"}
 }
 """
+
 import json
 import re
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from typing import Any, Dict, Iterable, List, Optional, Union
 @dataclass
 class TriggerRule:
     """Represents a trigger rule that activates a scenario based on user text."""
+
     pattern: str
     type: str = "keyword"  # 'keyword' or 'regex'
     tags: List[str] = field(default_factory=list)
@@ -47,6 +49,7 @@ class TriggerRule:
 @dataclass
 class CustomerPersona:
     """Structured customer persona information."""
+
     role: str
     profile: Optional[str] = None
     goals: List[str] = field(default_factory=list)
@@ -57,6 +60,7 @@ class CustomerPersona:
 @dataclass
 class ScenarioConfig:
     """Rollout scenario configuration."""
+
     scenario_id: str
     system_prompt: str
     customer_persona: CustomerPersona
@@ -68,31 +72,53 @@ class ScenarioConfig:
         """Return all trigger rules that match the provided text."""
         return [t for t in self.triggers if t.matches(text)]
 
-    def to_system_messages(self) -> List[Dict[str, str]]:
-        """Build system role messages from system_prompt and persona.
+    # Legacy single system messages method removed in favor of dual personas
 
-        Returns a list of messages that can be prepended to conversation history,
-        including a system message for the prompt and optionally a system message
-        encoding persona key attributes.
+    def to_dual_persona_system_messages(self) -> Dict[str, List[Dict[str, str]]]:
+        """Build separated system messages for user-persona and assistant-persona.
+
+        Returns a dict with keys:
+          - 'system_messages_user': system messages emphasizing the customer persona
+          - 'system_messages_assistant': system messages emphasizing the seller/assistant persona
         """
-        messages: List[Dict[str, str]] = []
+        # Base system prompt shown to both sides
+        base_prompt = []
         if self.system_prompt:
-            messages.append({"role": "system", "content": self.system_prompt})
-        # Encode persona as a compact system message for downstream formatting
-        persona_bits: List[str] = []
-        persona_bits.append(f"role: {self.customer_persona.role}")
+            base_prompt.append({"role": "system", "content": self.system_prompt})
+
+        # User/customer persona encoding
+        user_bits: List[str] = [f"role: {self.customer_persona.role}"]
         if self.customer_persona.profile:
-            persona_bits.append(f"profile: {self.customer_persona.profile}")
+            user_bits.append(f"profile: {self.customer_persona.profile}")
         if self.customer_persona.goals:
-            persona_bits.append("goals: " + ", ".join(self.customer_persona.goals))
+            user_bits.append("goals: " + ", ".join(self.customer_persona.goals))
         if self.customer_persona.tone:
-            persona_bits.append(f"tone: {self.customer_persona.tone}")
+            user_bits.append(f"tone: {self.customer_persona.tone}")
         if self.customer_persona.extras:
-            extras_pairs = ", ".join(f"{k}: {v}" for k, v in self.customer_persona.extras.items())
-            persona_bits.append(f"extras: {extras_pairs}")
-        persona_text = "Persona - " + "; ".join(persona_bits)
-        messages.append({"role": "system", "content": persona_text})
-        return messages
+            extras_pairs = ", ".join(
+                f"{k}: {v}" for k, v in self.customer_persona.extras.items()
+            )
+            user_bits.append(f"extras: {extras_pairs}")
+        user_msg = {
+            "role": "system",
+            "content": "Customer Persona - " + "; ".join(user_bits),
+        }
+
+        # Assistant/seller persona could be the same or provided via metadata at runtime
+        # Here we prepare a placeholder that downstream can override/extend via scenario metadata.
+        assistant_bits: List[str] = [
+            "role: sales agent",
+            "objective: promote product and close deal",
+        ]
+        assistant_msg = {
+            "role": "system",
+            "content": "Assistant Persona - " + "; ".join(assistant_bits),
+        }
+
+        return {
+            "system_messages_user": base_prompt + [user_msg],
+            "system_messages_assistant": base_prompt + [assistant_msg],
+        }
 
 
 class ScenarioConfigLoader:
@@ -154,7 +180,11 @@ class ScenarioConfigLoader:
             profile=persona_raw.get("profile"),
             goals=list(persona_raw.get("goals", [])),
             tone=persona_raw.get("tone"),
-            extras={k: v for k, v in persona_raw.items() if k not in {"role", "profile", "goals", "tone"}},
+            extras={
+                k: v
+                for k, v in persona_raw.items()
+                if k not in {"role", "profile", "goals", "tone"}
+            },
         )
 
         triggers_raw = raw.get("triggers", [])
@@ -215,5 +245,3 @@ class ScenarioConfigLoader:
         """Iterate through scenarios."""
         self.load()
         return iter(self._scenarios.values())
-
-

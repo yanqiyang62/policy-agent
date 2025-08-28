@@ -1,4 +1,5 @@
 """Base rollout class for dialogue tree search."""
+
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -8,21 +9,21 @@ from .dialogue_node import DialogueNode
 
 # Import the new model interface from the models module
 try:
-    from ..models.base import ModelInterface
+    from models.base import ModelInterface
 except ImportError:
     # Fallback for backward compatibility during transition
     from typing import Protocol
-    
+
     class ModelInterface(Protocol):
         """Protocol for models used in rollout."""
-        
+
         def generate_response(
             self,
             conversation_history: List[Dict[str, str]],
             max_length: int = 512,
             temperature: float = 1.0,
             top_p: float = 1.0,
-            **kwargs: Any
+            **kwargs: Any,
         ) -> Tuple[str, Optional[torch.Tensor]]:
             """Generate a response given conversation history."""
             ...
@@ -30,14 +31,14 @@ except ImportError:
 
 class TerminationCondition(ABC):
     """Abstract base class for termination conditions."""
-    
+
     @abstractmethod
     def should_terminate(self, node: DialogueNode) -> Tuple[bool, str]:
         """Check if search should terminate at this node.
-        
+
         Args:
             node: Current dialogue node
-            
+
         Returns:
             Tuple of (should_terminate, reason)
         """
@@ -46,10 +47,10 @@ class TerminationCondition(ABC):
 
 class MaxDepthTermination(TerminationCondition):
     """Terminate when maximum depth is reached."""
-    
+
     def __init__(self, max_depth: int):
         self.max_depth = max_depth
-    
+
     def should_terminate(self, node: DialogueNode) -> Tuple[bool, str]:
         if node.depth >= self.max_depth:
             return True, "max_depth"
@@ -58,17 +59,19 @@ class MaxDepthTermination(TerminationCondition):
 
 class RuleBasedTermination(TerminationCondition):
     """Terminate when a rule is hit (custom function)."""
-    
-    def __init__(self, rule_func: Callable[[DialogueNode], bool], reason: str = "rule_hit"):
+
+    def __init__(
+        self, rule_func: Callable[[DialogueNode], bool], reason: str = "rule_hit"
+    ):
         """Initialize with a custom rule function.
-        
+
         Args:
             rule_func: Function that takes a DialogueNode and returns bool
             reason: Reason string to use when rule is hit
         """
         self.rule_func = rule_func
         self.reason = reason
-    
+
     def should_terminate(self, node: DialogueNode) -> Tuple[bool, str]:
         if self.rule_func(node):
             return True, self.reason
@@ -77,22 +80,22 @@ class RuleBasedTermination(TerminationCondition):
 
 class BaseRollout(ABC):
     """Abstract base class for rollout implementations.
-    
+
     Rollout performs tree search by expanding dialogue nodes with model generations.
     Supports different search strategies (beam search, tree search, etc.) through
     subclass implementations.
     """
-    
+
     def __init__(
         self,
         policy_model: ModelInterface,
         actor_model: Optional[ModelInterface] = None,
         termination_conditions: Optional[List[TerminationCondition]] = None,
         max_width: int = 4,
-        generation_config: Optional[Dict[str, Any]] = None
+        generation_config: Optional[Dict[str, Any]] = None,
     ):
         """Initialize base rollout.
-        
+
         Args:
             policy_model: Model being trained (for policy optimization)
             actor_model: Model for generating responses (can be same as policy_model)
@@ -105,40 +108,37 @@ class BaseRollout(ABC):
         self.termination_conditions = termination_conditions or []
         self.max_width = max_width
         self.generation_config = generation_config or {}
-        
+
         # Default generation settings
         self.default_gen_config = {
             "max_length": 512,
             "temperature": 1.0,
             "top_p": 1.0,
-            **self.generation_config
+            **self.generation_config,
         }
-    
+
     @abstractmethod
     def rollout(
-        self,
-        root_node: DialogueNode,
-        num_turns: int = 3,
-        **kwargs: Any
+        self, root_node: DialogueNode, num_turns: int = 3, **kwargs: Any
     ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
         """Perform rollout search from root node.
-        
+
         Args:
             root_node: Starting node for search
             num_turns: Number of dialogue turns to generate
             **kwargs: Additional search parameters
-            
+
         Returns:
             Tuple of (updated_root_node, first_branch_conversation_histories)
         """
         pass
-    
+
     def check_termination(self, node: DialogueNode) -> Tuple[bool, str]:
         """Check all termination conditions for a node.
-        
+
         Args:
             node: Node to check
-            
+
         Returns:
             Tuple of (should_terminate, reason)
         """
@@ -147,52 +147,49 @@ class BaseRollout(ABC):
             if should_terminate:
                 return True, reason
         return False, ""
-    
+
     def generate_responses(
         self,
         conversation_history: List[Dict[str, str]],
         model: Optional[ModelInterface] = None,
         num_responses: int = 1,
-        **gen_kwargs: Any
+        **gen_kwargs: Any,
     ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate multiple responses for a conversation.
-        
+
         Args:
             conversation_history: Current conversation
             model: Model to use (defaults to actor_model)
             num_responses: Number of responses to generate
             **gen_kwargs: Override generation config
-            
+
         Returns:
             List of (response_text, logprobs) tuples
         """
-        model = model or self.actor_model
         config = {**self.default_gen_config, **gen_kwargs}
-        
+
         responses = []
         for _ in range(num_responses):
-            response, logprobs = model.generate_response(
-                conversation_history, **config
-            )
+            response, logprobs = model.generate_response(conversation_history, **config)
             responses.append((response, logprobs))
-        
+
         return responses
-    
+
     def expand_node(
         self,
         node: DialogueNode,
         num_responses: int = 1,
         model: Optional[ModelInterface] = None,
-        **gen_kwargs: Any
+        **gen_kwargs: Any,
     ) -> List[DialogueNode]:
         """Expand a node by generating child responses.
-        
+
         Args:
             node: Parent node to expand
             num_responses: Number of child responses to generate
             model: Model to use for generation
             **gen_kwargs: Generation parameters
-            
+
         Returns:
             List of new child nodes
         """
@@ -201,85 +198,151 @@ class BaseRollout(ABC):
         if should_terminate:
             node.mark_terminal(reason)
             return []
-        
-        # Get conversation history
-        history = node.get_conversation_history()
-        
+
+        # Get conversation history with persona-specific system messages.
+        # If next_role is assistant (policy speaks), prefer assistant-oriented system key;
+        # if next_role is user (customer speaks), prefer user-oriented system key.
+        system_key = None
+        if node.role == "user":
+            # Next is assistant
+            system_key = "system_messages_assistant"
+        else:
+            # Next is user
+            system_key = "system_messages_user"
+        history = node.get_conversation_history(system_messages_key=system_key)
+
         # Determine next role (alternate between user/assistant)
         next_role = "assistant" if node.role == "user" else "user"
-        
+
+        # Select model based on next role if not explicitly provided
+        # - When assistant responds, use policy_model
+        # - Otherwise (e.g., user turn), use actor_model
+        if model is None:
+            if next_role == "assistant":
+                model_to_use = self.policy_model
+            else:
+                model_to_use = self.actor_model
+        else:
+            model_to_use = model
+
+        # Normalize history so the underlying LLM always replies as assistant.
+        # If the next desired role is 'user', swap user/assistant roles in the
+        # history so that the LLM still generates an 'assistant' reply, which we
+        # will then attribute to a 'user' turn in the tree.
+        normalized_history = self._normalize_history_for_assistant_generation(
+            history, next_role
+        )
+
         # Generate responses
         responses = self.generate_responses(
-            history, model=model, num_responses=num_responses, **gen_kwargs
+            normalized_history,
+            model=model_to_use,
+            num_responses=num_responses,
+            **gen_kwargs,
         )
-        
+
         # Create child nodes
         children = []
         for i, (response_text, logprobs) in enumerate(responses):
             child = DialogueNode(
                 message=response_text,
                 role=next_role,
-                logprobs=logprobs,
+                logprobs=logprobs,  # Save logprobs from rollout time policy (π_old)
                 generation_id=f"{node.generation_id or 'root'}_{i}",
-                model_name=getattr(model or self.actor_model, "name", "unknown")
+                model_name=getattr(model_to_use, "name", "unknown"),
             )
-            
+
             # Check termination for new child
             should_terminate, reason = self.check_termination(child)
             if should_terminate:
                 child.mark_terminal(reason)
-            
+
             node.add_child(child)
             children.append(child)
-        
+
         return children
-    
+
+    def _normalize_history_for_assistant_generation(
+        self, history: List[Dict[str, str]], next_role: str
+    ) -> List[Dict[str, str]]:
+        """Normalize conversation so the LLM always generates as assistant.
+
+        Many chat LLMs are configured to generate only assistant messages. When the
+        desired next role is 'user', we invert user/assistant roles in the provided
+        history so that, from the LLM's perspective, the next message is still from
+        the assistant. System messages are preserved.
+
+        Args:
+            history: Conversation history including any system messages.
+            next_role: The desired role for the new node in the dialogue tree.
+
+        Returns:
+            A possibly transformed history suitable for assistant-only generation.
+        """
+        if next_role != "user":
+            # No transformation needed when assistant is the next to speak.
+            return history
+
+        transformed: List[Dict[str, str]] = []
+        for turn in history:
+            role = turn.get("role", "user")
+            if role == "assistant":
+                new_role = "user"
+            elif role == "user":
+                new_role = "assistant"
+            else:
+                # Keep system and any other roles unchanged
+                new_role = role
+            transformed.append({"role": new_role, "content": turn.get("content", "")})
+        return transformed
+
     def score_node(self, node: DialogueNode) -> float:
         """Score a node for search prioritization.
-        
+
         Default implementation returns 0.0. Subclasses can override
         for more sophisticated scoring.
-        
+
         Args:
             node: Node to score
-            
+
         Returns:
             Score (higher is better)
         """
         return 0.0
-    
+
     def add_termination_condition(self, condition: TerminationCondition) -> None:
         """Add a termination condition."""
         self.termination_conditions.append(condition)
-    
+
     def get_search_statistics(self, root: DialogueNode) -> Dict[str, Any]:
         """Get statistics about the search tree.
-        
+
         Args:
             root: Root node of search tree
-            
+
         Returns:
             Dictionary with search statistics
         """
         all_nodes = [root]
         queue = [root]
-        
+
         while queue:
             node = queue.pop(0)
             for child in node.children:
                 all_nodes.append(child)
                 queue.append(child)
-        
+
         terminal_nodes = [n for n in all_nodes if n.is_terminal]
         leaf_nodes = [n for n in all_nodes if not n.children]
-        
+
         depths = [n.depth for n in all_nodes]
-        
+
         return {
             "total_nodes": len(all_nodes),
             "terminal_nodes": len(terminal_nodes),
             "leaf_nodes": len(leaf_nodes),
             "max_depth": max(depths) if depths else 0,
             "avg_depth": sum(depths) / len(depths) if depths else 0,
-            "branching_factor": sum(len(n.children) for n in all_nodes) / max(len(all_nodes), 1)
+            "branching_factor": sum(len(n.children) for n in all_nodes)
+            / max(len(all_nodes), 1),
         }

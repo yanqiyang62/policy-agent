@@ -6,7 +6,7 @@
 
 - **统一模型接口**：支持在线训练模型、仅推理模型、OpenAI API模型
 - **DeepSpeed集成**：高效的大模型训练支持 
-- **灵活的Rollout系统**：Beam Search、Tree Search等多种策略
+- **灵活的Rollout系统**：Beam Search
 - **GRPO损失函数**：组相对策略优化，提升训练效果
 - **混合模型策略**：可以组合使用不同类型的模型
 
@@ -141,6 +141,133 @@ python train_grpo.py \
 2. **奖励计算**: 为每个对话路径计算质量奖励
 3. **损失计算**: 使用GRPO损失函数优化策略
 4. **模型更新**: 通过DeepSpeed高效更新参数
+
+### 🧭 训练流水线（GRPO）详解
+
+以下流程对应 `train_grpo.py`、`training/trainer.py`、`training/data_utils.py`、`losses/grpo.py` 以及 `rollouts/*`：
+
+- 数据与组件初始化（train_grpo.py）
+  - 解析命令行参数：模型、rollout 策略（`beam_search`）、`--num_turns`（每次 rollout 对话轮数，默认 3）、`--responses_per_turn`（每轮生成的候选数）、`--beam_width`、`--max_depth`、`--kl_coef`、`--clip_coef`、DeepSpeed 与日志参数等。
+  - 加载策略模型为 `OnlineModel`；可选加载参考模型（用于 KL 正则）；根据 `--actor_model_type` 创建 actor（可与策略相同、推理模型或 OpenAI 模型）。
+  - 构建 `Rollout`：
+    - Beam Search：`BeamSearchRollout(policy_model, actor_model, beam_width, termination_conditions, generation_config)`。
+    - 终止条件默认包含：最大深度（`MaxDepthTermination`）+ 基于规则的会话完成检测。
+  - 奖励函数：可通过 `--reward_udf` 与 `--reward_model_fn` 同时提供（签名均为 `(node, history) -> float`），在 `GRPOTrainer` 中按“求和”组合。
+
+- Rollout 生成（training/data_utils.py → create_training_batch）
+  - 对每个训练 root（`DialogueNode(role="user")`）调用 `rollout.rollout(root, num_turns, responses_per_turn)` 构建对话树。
+  - Beam Search 每一轮：扩展当前 beam 中的节点，打分并保留 top-`beam_width`（默认打分函数为启发式；如需按奖励选 beam，可自定义 `score_function` 传入 `BeamSearchRollout`）。
+  - 终止条件在节点扩展前后检查；如果全部节点终止会提前结束，无需跑满 `num_turns`。
+
+- 奖励计算与向上传播（training/data_utils.py → compute_rewards_from_tree）
+  - 对树中所有节点以 `(node, history)` 计算奖励，写入 `node.metadata["reward"]`。
+  - 若 `propagate_rewards=True`（默认）：将子节点奖励取均值回传到父节点 `metadata["propagated_reward"]`，用于“首轮回复”的监督信号。
+
+- 训练样本选择（create_training_batch）
+  - 仅选择每个 root 的“首个 assistant 回复”（root 的子节点且 `role=="assistant"`）作为训练样本。
+  - 样本内容：
+    - `conversation_history`：从 root 到该首答之前的对话（不含该回复）。
+    - `response`：该首答文本。
+    - `reward`：优先取 `propagated_reward`，否则回落到本节点 `reward`。
+    - `old_logprobs`：生成该首答时的 token 级对数概率（从节点 `logprobs` 带入）。
+    - `group_id`：同一批内不同 root 的分组 id，用于组内标准化优势。
+
+- 批数据整理（RolloutDataCollator）
+  - 将 `conversation_history` 格式化为提示（若 tokenizer 提供 `apply_chat_template` 则优先使用），拼接回复得到完整序列；构造 `labels`。
+  - 生成 `response_mask`，仅在回复 token 区间计算损失。
+  - 对齐可选的 `old_logprobs`（pad/truncate 到与标签一致的长度）。
+
+- 前向/损失（GRPO，losses/grpo.py）
+  - 计算当前策略 `logprobs`；若配置参考策略且 `kl_coef>0`，计算 `ref_logprobs` 并使用无偏 KL 估计（Schulman, 2020）。
+  - 组内标准化优势（Group-Standardized Advantage）：对同组样本的 `rewards` 做标准化得到 `advantages`。
+  - PPO 风格裁剪：按 token 计算 `ratio = exp(logprobs - old_logprobs)`，与 `advantages` 相乘并裁剪，掩码到回复 token 后对序列取均值，再对组取均值。
+  - KL 正则（可选）：对 token 级 KL 做掩码均值并按 `kl_coef` 加到目标上。
+
+- 反传与更新
+  - `policy_model.backward(loss)` 与 `policy_model.step()` 完成一次参数更新；支持 DeepSpeed ZeRO 与混合精度配置。
+
+- 评估（_evaluate）
+  - 在 eval roots 上执行同样的 rollout 与奖励计算，统计叶子节点奖励的均值/方差/极值，并打印少量会话样本。
+
+### 🔑 关键超参数
+
+- 生成与搜索：
+  - `--num_turns`：每次 rollout 的对话轮数（默认 3），可能因终止条件提前结束。
+  - `--responses_per_turn`：每轮扩展时每个节点生成的候选回复数。
+  - `--beam_width`：Beam Search 的 beam 大小。
+  - `--max_depth`：对话树最大深度（终止条件之一）。
+- 损失与正则：
+  - `--kl_coef`：参考策略 KL 正则系数。
+  - `--clip_coef`：PPO 裁剪系数（epsilon）。
+- 奖励来源：
+  - `--reward_udf` 与 `--reward_model_fn` 可同时提供，二者输出相加。
+
+### 🧪 自定义 Beam 排序（按奖励）
+
+默认 `BeamSearchRollout` 不再提供内置打分；如果未提供 `score_function`，会退化为“无排序的 BFS 风格遍历”（仍可用 `beam_width` 限幅）。若希望“每步按奖励选 top-N 作为 beams”，可以：
+
+```python
+def score_by_reward(node):
+    # Assume you compute reward on-the-fly, or prefill node.metadata["reward"]
+    # Fallback to 0.0 if not available
+    return float(node.metadata.get("reward", 0.0))
+
+rollout = BeamSearchRollout(
+    policy_model=policy_model,
+    actor_model=actor_model,
+    beam_width=3,
+    score_function=score_by_reward,
+)
+```
+
+或在 rollout 前先通过自定义逻辑给节点设定 `node.score`/`metadata["quality_score"]` 以覆盖默认排序。
+
+### 🧰 常用命令与参数示例
+
+```bash
+# 基本训练（需提供场景 JSONL）
+python train_grpo.py \
+  --policy_model_name microsoft/DialoGPT-small \
+  --scenarios_jsonl /abs/path/scenarios.jsonl \
+  --num_epochs 3 \
+  --batch_size 4 \
+  --num_turns 3 \
+  --responses_per_turn 2 \
+  --rollout_type beam_search \
+  --beam_width 3 \
+  --max_depth 6 \
+  --kl_coef 0.1 \
+  --clip_coef 0.2
+
+# 使用参考策略进行 KL 正则
+python train_grpo.py \
+  --policy_model_name policy/ckpt \
+  --reference_model_name reference/ckpt \
+  --scenarios_jsonl /abs/path/scenarios.jsonl \
+  --kl_coef 0.2
+
+# 指定奖励函数（UDF + 模型）并叠加
+python train_grpo.py \
+  --policy_model_name microsoft/DialoGPT-small \
+  --scenarios_jsonl /abs/path/scenarios.jsonl \
+  --reward_udf mypkg.my_rewards:user_defined_reward \
+  --reward_model_fn mypkg.my_rewards:reward_model_score
+
+# 指定 actor 类型
+python train_grpo.py \
+  --policy_model_name microsoft/DialoGPT-small \
+  --actor_model_type inference \
+  --actor_model_name microsoft/DialoGPT-medium \
+  --scenarios_jsonl /abs/path/scenarios.jsonl
+
+# OpenAI 作为 actor（仅生成，不训练）
+python train_grpo.py \
+  --policy_model_name microsoft/DialoGPT-small \
+  --actor_model_type openai \
+  --openai_api_key your-api-key \
+  --openai_model gpt-3.5-turbo \
+  --scenarios_jsonl /abs/path/scenarios.jsonl
+```
 
 ## 📖 详细文档
 

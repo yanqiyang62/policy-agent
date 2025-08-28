@@ -5,12 +5,12 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from transformers import PreTrainedTokenizer
 
-from ..rollouts.base import BaseRollout
-from ..rollouts.dialogue_node import DialogueNode
+from rollouts.base import BaseRollout
+from rollouts.dialogue_node import DialogueNode
 
 
 class RolloutDataCollator:
-    """Rolloutdata整理器 - 用于准备Trainingdata"""
+    """Rollout data collator - for preparing training data"""
     
     def __init__(
         self,
@@ -19,13 +19,13 @@ class RolloutDataCollator:
         pad_to_multiple_of: Optional[int] = None,
         return_tensors: str = "pt",
     ):
-        """Initializedata整理器
+        """Initialize data collator
         
         Args:
-            tokenizer: 分词器
-            max_length: 最大序列长度
-            pad_to_multiple_of: padding到此数字的倍数
-            return_tensors: 返回的张量类型
+            tokenizer: Tokenizer
+            max_length: Maximum sequence length
+            pad_to_multiple_of: Pad to multiple of this number
+            return_tensors: Type of tensors to return
         """
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -37,20 +37,20 @@ class RolloutDataCollator:
         self,
         batch: List[Dict[str, Any]]
     ) -> Dict[str, torch.Tensor]:
-        """整理批次data
+        """Collate batch data
         
         Args:
-            batch: 批次数据列表，每个元素包含:
-                - conversation_history: 对话历史
-                - response: 响应文本
-                - reward: 奖励值
-                - group_id: 组ID
-                - old_logprobs: 旧策略的logprobs (可选)
+            batch: List of batch data, each element contains:
+                - conversation_history: Conversation history
+                - response: Response text
+                - reward: Reward value
+                - group_id: Group ID
+                - old_logprobs: Old policy logprobs (optional)
                 
         Returns:
-            整理后的批次字典
+            Collated batch dictionary
         """
-        # 准备input文本
+        # Prepare input texts
         input_texts = []
         full_texts = []
         rewards = []
@@ -61,7 +61,7 @@ class RolloutDataCollator:
             history = item["conversation_history"]
             response = item["response"]
             
-            # 格式化对话
+            # Format conversation
             input_text = self._format_conversation(history)
             full_text = input_text + response
             
@@ -70,23 +70,13 @@ class RolloutDataCollator:
             rewards.append(item["reward"])
             group_ids.append(item["group_id"])
             
-            # Process旧logprobs
+            # Process old logprobs
             if "old_logprobs" in item and item["old_logprobs"] is not None:
                 old_logprobs_list.append(item["old_logprobs"])
             else:
                 old_logprobs_list.append(None)
         
-        # 编码input序列
-        input_encodings = self.tokenizer(
-            input_texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=self.max_length,
-            pad_to_multiple_of=self.pad_to_multiple_of,
-        )
-        
-        # 编码完整序列（package含response）
+        # Encode full sequences (including response)
         full_encodings = self.tokenizer(
             full_texts,
             return_tensors="pt",
@@ -96,24 +86,20 @@ class RolloutDataCollator:
             pad_to_multiple_of=self.pad_to_multiple_of,
         )
         
-        # Create标签（用于Calculate损失的目标序列）
+        # Create labels (target sequences for loss calculation)
         labels = full_encodings.input_ids.clone()
         
-        # CalculateresponseStart位置
-        response_start_indices = []
-        for input_text in input_texts:
-            input_tokens = self.tokenizer.encode(input_text, add_special_tokens=False)
-            response_start_indices.append(len(input_tokens))
+        # Store formatted prompts for response logprob computation during training
+        formatted_prompts = []
+        old_logprobs_list = []
+        for item in batch:
+            formatted_prompt = self._format_conversation(item["conversation_history"])
+            formatted_prompts.append(formatted_prompt)
+            old_logprobs_list.append(item.get("old_logprobs"))
         
-        # Createattention mask用于只在response部分Calculate损失
-        response_masks = torch.zeros_like(labels, dtype=torch.bool)
-        for i, start_idx in enumerate(response_start_indices):
-            response_masks[i, start_idx:] = True
-        
-        # Process旧logprobs
+        # Process old logprobs from rollout time
         old_logprobs = None
         if any(olp is not None for olp in old_logprobs_list):
-            # 如果有旧logprobs，进行padding
             valid_old_logprobs = [olp for olp in old_logprobs_list if olp is not None]
             if valid_old_logprobs:
                 old_logprobs = pad_sequence(
@@ -121,20 +107,6 @@ class RolloutDataCollator:
                     batch_first=True, 
                     padding_value=0.0
                 )
-                
-                # 确保维度匹配
-                if old_logprobs.shape[1] != labels.shape[1]:
-                    target_length = labels.shape[1]
-                    if old_logprobs.shape[1] < target_length:
-                        # Pad
-                        pad_size = target_length - old_logprobs.shape[1]
-                        old_logprobs = torch.cat([
-                            old_logprobs,
-                            torch.zeros(old_logprobs.shape[0], pad_size)
-                        ], dim=1)
-                    else:
-                        # Truncate
-                        old_logprobs = old_logprobs[:, :target_length]
         
         result = {
             "input_ids": full_encodings.input_ids,
@@ -142,8 +114,8 @@ class RolloutDataCollator:
             "labels": labels,
             "rewards": torch.tensor(rewards, dtype=torch.float),
             "group_ids": torch.tensor(group_ids, dtype=torch.long),
-            "response_mask": response_masks,
-            "response_start_indices": torch.tensor(response_start_indices, dtype=torch.long),
+            "prompts": formatted_prompts,  # For computing current policy logprobs
+            "responses": [item["response"] for item in batch],
         }
         
         if old_logprobs is not None:
@@ -196,15 +168,15 @@ def create_training_batch(
     """Create training batch from rollout results
     
     Args:
-        rollout: Rollout实例
-        root_nodes: 根节点列表
-        num_turns: 对话轮数
-        responses_per_turn: 每轮响应数
-        reward_function: 奖励计算函数
-        **rollout_kwargs: rollout额外参数
+        rollout: Rollout instance
+        root_nodes: List of root nodes
+        num_turns: Number of dialogue turns
+        responses_per_turn: Number of responses per turn
+        reward_function: Reward calculation function
+        **rollout_kwargs: Additional rollout arguments
         
     Returns:
-        训练数据批次
+        Training data batch
     """
     batch_data = []
     
@@ -229,8 +201,11 @@ def create_training_batch(
             continue
         
         for first_reply_node in first_assistant_nodes:
-            # Conversation up to and including the first assistant reply
-            conversation_history = first_reply_node.get_conversation_history()
+            # Conversation up to and including the first assistant reply.
+            # Use assistant-oriented system messages for policy training.
+            conversation_history = first_reply_node.get_conversation_history(
+                system_messages_key="system_messages_assistant"
+            )
             if len(conversation_history) < 2:
                 continue
             input_history = conversation_history[:-1]
@@ -242,7 +217,7 @@ def create_training_batch(
                 first_reply_node.metadata.get("reward", 0.0)
             )
             
-            # Old logprobs correspond to the first assistant reply
+            # Old logprobs from rollout time policy (π_old from step 7)
             old_logprobs = first_reply_node.logprobs
             
             batch_data.append({
@@ -250,7 +225,7 @@ def create_training_batch(
                 "response": first_response,
                 "reward": reward,
                 "group_id": group_id,
-                "old_logprobs": old_logprobs,
+                "old_logprobs": old_logprobs,  # From rollout time policy
                 "node_metadata": first_reply_node.metadata.copy(),
                 "root_node_id": id(root_node),
             })
@@ -263,27 +238,27 @@ def compute_rewards_from_tree(
     reward_function: callable,
     propagate_rewards: bool = True
 ) -> None:
-    """Calculate树中所有节点的奖励
+    """Calculate rewards for all nodes in the tree
     
     Args:
-        root_node: 根节点
-        reward_function: 奖励计算函数 (node, conversation_history) -> float
-        propagate_rewards: 是否向上传播奖励给父节点
+        root_node: Root node
+        reward_function: Reward calculation function (node, conversation_history) -> float
+        propagate_rewards: Whether to propagate rewards upward to parent nodes
     """
     
     def _compute_recursive(node: DialogueNode) -> float:
-        # 为当前节点Calculate奖励
+        # Calculate reward for current node
         conversation_history = node.get_conversation_history()
         reward = reward_function(node, conversation_history)
         node.metadata["reward"] = reward
         
-        # 递归Process子节点
+        # Recursively process child nodes
         child_rewards = []
         for child in node.children:
             child_reward = _compute_recursive(child)
             child_rewards.append(child_reward)
         
-        # 如果启用奖励传播，使用子节点奖励的平均值
+        # If reward propagation is enabled, use average of child rewards
         if propagate_rewards and child_rewards:
             propagated_reward = sum(child_rewards) / len(child_rewards)
             node.metadata["propagated_reward"] = propagated_reward
@@ -298,22 +273,22 @@ def create_comparison_pairs(
     batch_data: List[Dict[str, Any]],
     comparison_function: Optional[callable] = None
 ) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
-    """Create比较对用于排序学习
+    """Create comparison pairs for ranking learning
     
     Args:
-        batch_data: 训练数据批次
-        comparison_function: 比较函数，返回True如果第一个样本更好
+        batch_data: Training data batch
+        comparison_function: Comparison function, returns True if first sample is better
         
     Returns:
-        比较对列表 (better_sample, worse_sample)
+        List of comparison pairs (better_sample, worse_sample)
     """
     if comparison_function is None:
-        # 默认基于奖励比较
+        # Default reward-based comparison
         comparison_function = lambda a, b: a["reward"] > b["reward"]
     
     pairs = []
     
-    # 按组分组
+    # Group by groups
     groups = {}
     for item in batch_data:
         group_id = item["group_id"]
@@ -321,15 +296,15 @@ def create_comparison_pairs(
             groups[group_id] = []
         groups[group_id].append(item)
     
-    # 在每组内Create比较对
+    # Create comparison pairs within each group
     for group_id, group_items in groups.items():
         if len(group_items) < 2:
             continue
         
-        # 排序以找到最佳和最差样本
+        # Sort to find best and worst samples
         sorted_items = sorted(group_items, key=lambda x: x["reward"], reverse=True)
         
-        # Create比较对
+        # Create comparison pairs
         for i in range(len(sorted_items)):
             for j in range(i + 1, len(sorted_items)):
                 better_item = sorted_items[i]
@@ -347,16 +322,16 @@ def prepare_reference_logprobs(
     tokenizer: PreTrainedTokenizer,
     max_length: int = 512
 ) -> List[Dict[str, Any]]:
-    """使用参考modelCalculatelogprobs
+    """Calculate logprobs using reference model
     
     Args:
-        batch_data: 训练数据批次
-        reference_model: 参考模型
-        tokenizer: 分词器
-        max_length: 最大长度
+        batch_data: Training data batch
+        reference_model: Reference model
+        tokenizer: Tokenizer
+        max_length: Maximum length
         
     Returns:
-        增强了参考logprobs的批次数据
+        Batch data enhanced with reference logprobs
     """
     enhanced_batch = []
     
@@ -364,11 +339,11 @@ def prepare_reference_logprobs(
         conversation_history = item["conversation_history"]
         response = item["response"]
         
-        # 格式化input
+        # Format input
         input_text = RolloutDataCollator(tokenizer)._format_conversation(conversation_history)
         full_text = input_text + response
         
-        # 编码
+        # Encode
         encoding = tokenizer(
             full_text,
             return_tensors="pt",
@@ -377,7 +352,7 @@ def prepare_reference_logprobs(
             max_length=max_length
         )
         
-        # Calculate参考logprobs
+        # Calculate reference logprobs
         with torch.no_grad():
             if hasattr(reference_model, "get_logprobs"):
                 ref_logprobs = reference_model.get_logprobs(
@@ -385,7 +360,7 @@ def prepare_reference_logprobs(
                     attention_mask=encoding.attention_mask
                 )
             else:
-                # 使用model直接Forward pass
+                # Use model direct forward pass
                 outputs = reference_model(
                     input_ids=encoding.input_ids,
                     attention_mask=encoding.attention_mask
@@ -393,7 +368,7 @@ def prepare_reference_logprobs(
                 logits = outputs.logits
                 ref_logprobs = torch.log_softmax(logits, dim=-1)
         
-        # 添加到item中
+        # Add to item
         item["ref_logprobs"] = ref_logprobs.squeeze(0) if ref_logprobs.dim() > 1 else ref_logprobs
         enhanced_batch.append(item)
     

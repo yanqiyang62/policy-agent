@@ -1,6 +1,7 @@
 """Online model implementation - model that participates in training updates"""
 
 from typing import Any, Dict, List, Optional, Tuple, Union
+
 import torch
 import torch.nn.functional as F
 from transformers import PreTrainedModel, PreTrainedTokenizer
@@ -10,7 +11,7 @@ from .base import TrainableModel
 
 class OnlineModel(TrainableModel):
     """Online model class - supports training and DeepSpeed integration"""
-    
+
     def __init__(
         self,
         name: str,
@@ -19,10 +20,10 @@ class OnlineModel(TrainableModel):
         device: Optional[Union[str, torch.device]] = None,
         max_new_tokens: int = 512,
         pad_token_id: Optional[int] = None,
-        **kwargs: Any
+        **kwargs: Any,
     ):
         """Initialize online model
-        
+
         Args:
             name: Model name
             model: Hugging Face model
@@ -33,33 +34,37 @@ class OnlineModel(TrainableModel):
             **kwargs: Other parameters
         """
         super().__init__(name, model, tokenizer, device, **kwargs)
-        
+
         self.max_new_tokens = max_new_tokens
-        self.pad_token_id = pad_token_id or tokenizer.pad_token_id or tokenizer.eos_token_id
-        
+        self.pad_token_id = (
+            pad_token_id or tokenizer.pad_token_id or tokenizer.eos_token_id
+        )
+
         # DeepSpeed related attributes
         self.deepspeed_engine = None
         self.is_deepspeed_enabled = False
-        
+
         # Set default generation config
-        self.generation_config.update({
-            "max_new_tokens": max_new_tokens,
-            "do_sample": True,
-            "temperature": 1.0,
-            "top_p": 1.0,
-            "pad_token_id": self.pad_token_id,
-        })
-    
+        self.generation_config.update(
+            {
+                "max_new_tokens": max_new_tokens,
+                "do_sample": True,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "pad_token_id": self.pad_token_id,
+            }
+        )
+
     def enable_deepspeed(self, deepspeed_engine: Any) -> None:
         """Enable DeepSpeed engine
-        
+
         Args:
             deepspeed_engine: DeepSpeed engine instance
         """
         self.deepspeed_engine = deepspeed_engine
         self.is_deepspeed_enabled = True
         self.model = deepspeed_engine.module  # Get the actual model
-    
+
     def generate_response(
         self,
         conversation_history: List[Dict[str, str]],
@@ -67,10 +72,10 @@ class OnlineModel(TrainableModel):
         temperature: float = 1.0,
         top_p: float = 1.0,
         return_logprobs: bool = True,
-        **kwargs: Any
+        **kwargs: Any,
     ) -> Tuple[str, Optional[torch.Tensor]]:
         """Generate response
-        
+
         Args:
             conversation_history: Conversation history
             max_length: Maximum length
@@ -78,22 +83,22 @@ class OnlineModel(TrainableModel):
             top_p: Top-p parameter
             return_logprobs: Whether to return logprobs
             **kwargs: Other parameters
-            
+
         Returns:
             (Generated text, logprobs tensor or None)
         """
         # Build input text
         input_text = self._format_conversation(conversation_history)
-        
+
         # Encode input
         inputs = self.tokenizer(
             input_text,
             return_tensors="pt",
             padding=True,
             truncation=True,
-            max_length=max_length
+            max_length=max_length,
         ).to(self.device)
-        
+
         # Generation config
         gen_config = {
             "max_new_tokens": min(self.max_new_tokens, max_length),
@@ -104,67 +109,67 @@ class OnlineModel(TrainableModel):
             "eos_token_id": self.tokenizer.eos_token_id,
             "return_dict_in_generate": True,
             "output_scores": return_logprobs,
-            **kwargs
+            **kwargs,
         }
-        
+
         # Set to evaluation mode for generation
         was_training = self._is_training
         if was_training:
             self.eval()
-        
+
         try:
             with torch.no_grad():
                 outputs = self.model.generate(
                     input_ids=inputs.input_ids,
                     attention_mask=inputs.attention_mask,
-                    **gen_config
+                    **gen_config,
                 )
-            
+
             # Extract generated sequence
             generated_ids = outputs.sequences
             input_length = inputs.input_ids.shape[1]
             generated_tokens = generated_ids[0, input_length:]
-            
+
             # Decode generated text
             generated_text = self.tokenizer.decode(
                 generated_tokens,
                 skip_special_tokens=True,
-                clean_up_tokenization_spaces=True
+                clean_up_tokenization_spaces=True,
             )
-            
-            # Calculate logprobs
-            logprobs = None
-            if return_logprobs and hasattr(outputs, 'scores') and outputs.scores:
-                logprobs = self._compute_logprobs(outputs.scores, generated_tokens)
-            
-            return generated_text, logprobs
-        
+
+            # Compute response logprobs directly from generation scores (no extra forward)
+            response_logprobs = None
+            if return_logprobs and hasattr(outputs, "scores") and outputs.scores:
+                response_logprobs = self._compute_logprobs(outputs.scores, generated_tokens)
+
+            return generated_text, response_logprobs
+
         finally:
             # Restore original training state
             if was_training:
                 self.train()
-    
+
     def set_system_prompt(self, system_prompt: str) -> None:
         """Set system prompt for this model.
-        
+
         Args:
             system_prompt: System prompt content
         """
         self.set_metadata("system_prompt", system_prompt)
-    
+
     def get_logprobs(
         self,
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-        labels: Optional[torch.Tensor] = None
+        labels: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Get sequence logprobs for training
-        
+
         Args:
             input_ids: Input token ids
             attention_mask: Attention mask
             labels: Labels (target sequence for loss calculation)
-            
+
         Returns:
             logprobs tensor
         """
@@ -172,115 +177,121 @@ class OnlineModel(TrainableModel):
         outputs = self.forward(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            labels=labels if labels is not None else input_ids
+            labels=labels if labels is not None else input_ids,
         )
-        
+
         # Calculate logprobs
         logits = outputs.logits
-        
+
         if labels is not None:
             # If labels provided, calculate logprobs for corresponding positions
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
-            
+
             logprobs = F.log_softmax(shift_logits, dim=-1)
             # Collect logprobs for corresponding labels
-            token_logprobs = logprobs.gather(dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
+            token_logprobs = logprobs.gather(
+                dim=-1, index=shift_labels.unsqueeze(-1)
+            ).squeeze(-1)
         else:
             # Otherwise return logprobs for all tokens
             logprobs = F.log_softmax(logits, dim=-1)
             token_logprobs = logprobs[..., :-1, :]  # Remove last position
-        
+
         return token_logprobs
-    
+
     def compute_loss_inputs(
         self,
         conversation_histories: List[List[Dict[str, str]]],
         responses: List[str],
-        max_length: int = 512
+        max_length: int = 512,
     ) -> Dict[str, torch.Tensor]:
         """Prepare input data for GRPO loss calculation
-        
+
         Args:
-            conversation_histories: 对话历史列表
-            responses: 响应列表
-            max_length: 最大长度
-            
+            conversation_histories: List of conversation histories
+            responses: List of responses
+            max_length: Maximum length
+
         Returns:
-            包含input_ids, attention_mask, labels的字典
+            Dictionary containing input_ids, attention_mask, labels
         """
         batch_input_texts = []
         batch_full_texts = []
-        
+
         for history, response in zip(conversation_histories, responses):
             input_text = self._format_conversation(history)
             full_text = input_text + response
             batch_input_texts.append(input_text)
             batch_full_texts.append(full_text)
-        
+
         # Encode input
-        inputs = self.tokenizer(
+        self.tokenizer(
             batch_input_texts,
             return_tensors="pt",
             padding=True,
             truncation=True,
-            max_length=max_length
+            max_length=max_length,
         ).to(self.device)
-        
+
         # Encode full text (including response)
         full_inputs = self.tokenizer(
             batch_full_texts,
             return_tensors="pt",
             padding=True,
             truncation=True,
-            max_length=max_length
+            max_length=max_length,
         ).to(self.device)
-        
+
         return {
             "input_ids": full_inputs.input_ids,
             "attention_mask": full_inputs.attention_mask,
             "labels": full_inputs.input_ids,  # For calculating logprobs
-            "response_start_indices": [len(self.tokenizer.encode(text, add_special_tokens=False)) 
-                                     for text in batch_input_texts]
+            "response_start_indices": [
+                len(self.tokenizer.encode(text, add_special_tokens=False))
+                for text in batch_input_texts
+            ],
         }
-    
+
     def backward(self, loss: torch.Tensor) -> None:
         """Backward pass
-        
+
         Args:
-            loss: 损失张量
+            loss: Loss tensor
         """
         if self.is_deepspeed_enabled and self.deepspeed_engine:
             self.deepspeed_engine.backward(loss)
         else:
             loss.backward()
-    
+
     def step(self) -> None:
         """Optimizer step"""
         if self.is_deepspeed_enabled and self.deepspeed_engine:
             self.deepspeed_engine.step()
         else:
             # If not using DeepSpeed, optimizer needs to be handled externally
-            raise RuntimeError("DeepSpeed not enabled, optimizer step must be handled externally")
-    
+            raise RuntimeError(
+                "DeepSpeed not enabled, optimizer step must be handled externally"
+            )
+
     def _format_conversation(self, conversation_history: List[Dict[str, str]]) -> str:
         """Format conversation history into a single text string.
-        
+
         Supports optional 'system' role turns by prepending them as context lines
         if tokenizer template is unavailable.
         """
         # Prepend system prompt from metadata if provided
         system_prompt = self.get_metadata("system_prompt")
         if system_prompt:
-            history = [{"role": "system", "content": system_prompt}] + list(conversation_history)
+            history = [{"role": "system", "content": system_prompt}] + list(
+                conversation_history
+            )
         else:
             history = list(conversation_history)
-        
-        if hasattr(self.tokenizer, 'apply_chat_template'):
+
+        if hasattr(self.tokenizer, "apply_chat_template"):
             return self.tokenizer.apply_chat_template(
-                history,
-                tokenize=False,
-                add_generation_prompt=True
+                history, tokenize=False, add_generation_prompt=True
             )
         else:
             formatted_text = ""
@@ -300,37 +311,96 @@ class OnlineModel(TrainableModel):
                     formatted_text += f"Assistant: {content}\n"
             formatted_text += "Assistant: "
             return formatted_text
-    
+
     def _compute_logprobs(
-        self,
-        scores: List[torch.Tensor],
-        generated_tokens: torch.Tensor
+        self, scores: List[torch.Tensor], generated_tokens: torch.Tensor
     ) -> torch.Tensor:
         """Compute logprobs from generation scores
-        
+
         Args:
-            scores: 生成过程中的分数列表
-            generated_tokens: 生成的token序列
-            
+            scores: List of scores during generation
+            generated_tokens: Generated token sequence
+
         Returns:
-            logprobs张量
+            Logprobs tensor
         """
         logprobs_list = []
-        
+
         for i, score in enumerate(scores):
             if i < len(generated_tokens):
                 token_logprobs = F.log_softmax(score, dim=-1)
                 token_id = generated_tokens[i].item()
                 logprob = token_logprobs[0, token_id]
                 logprobs_list.append(logprob)
-        
+
         return torch.stack(logprobs_list) if logprobs_list else torch.tensor([])
     
-    def save_model(self, save_path: str) -> None:
-        """Save model
+    def compute_response_logprobs(
+        self,
+        prompt: str,
+        response: str,
+        max_length: int = 512
+    ) -> torch.Tensor:
+        """Compute logprobs for a response given prompt using teacher forcing.
         
         Args:
-            save_path: 保存路径
+            prompt: Input prompt text
+            response: Response text to compute logprobs for
+            max_length: Maximum sequence length
+            
+        Returns:
+            Response-only logprobs tensor [response_length]
+        """
+        # Format full sequence
+        full_text = prompt + response
+        
+        # Tokenize
+        full_inputs = self.tokenizer(
+            full_text,
+            return_tensors="pt",
+            padding=False,
+            truncation=True,
+            max_length=max_length
+        ).to(self.device)
+        
+        prompt_inputs = self.tokenizer(
+            prompt,
+            return_tensors="pt",
+            padding=False,
+            truncation=True,
+            max_length=max_length
+        ).to(self.device)
+        
+        prompt_length = prompt_inputs.input_ids.shape[1]
+        
+        # Forward pass
+        with torch.no_grad():
+            outputs = self.forward(
+                input_ids=full_inputs.input_ids,
+                attention_mask=full_inputs.attention_mask,
+                labels=full_inputs.input_ids
+            )
+        
+        # Extract response logprobs
+        logits = outputs.logits
+        shift_logits = logits[..., :-1, :].contiguous()
+        shift_labels = full_inputs.input_ids[..., 1:].contiguous()
+        
+        token_logprobs = F.log_softmax(shift_logits, dim=-1)
+        all_logprobs = token_logprobs.gather(
+            dim=-1, index=shift_labels.unsqueeze(-1)
+        ).squeeze(-1)  # [1, seq_len-1]
+        
+        # Extract only response portion (from prompt_length onward)
+        response_logprobs = all_logprobs[0, prompt_length-1:]  # Adjust for shift
+        
+        return response_logprobs
+
+    def save_model(self, save_path: str) -> None:
+        """Save model
+
+        Args:
+            save_path: Save path
         """
         if self.is_deepspeed_enabled and self.deepspeed_engine:
             self.deepspeed_engine.save_checkpoint(save_path)
@@ -338,16 +408,18 @@ class OnlineModel(TrainableModel):
             # Save model and tokenizer
             self.model.save_pretrained(save_path)
             self.tokenizer.save_pretrained(save_path)
-    
+
     def load_model(self, load_path: str) -> None:
         """Load model
-        
+
         Args:
-            load_path: 加载路径
+            load_path: Load path
         """
         if self.is_deepspeed_enabled and self.deepspeed_engine:
             self.deepspeed_engine.load_checkpoint(load_path)
         else:
             # Directly load state dict
-            state_dict = torch.load(f"{load_path}/pytorch_model.bin", map_location=self.device)
+            state_dict = torch.load(
+                f"{load_path}/pytorch_model.bin", map_location=self.device
+            )
             self.model.load_state_dict(state_dict)

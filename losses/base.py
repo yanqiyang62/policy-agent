@@ -28,5 +28,3 @@ class BaseLoss(nn.Module, ABC):
             Must include key ``"loss"`` (scalar). May include other metrics.
         """
         raise NotImplementedError
-
-

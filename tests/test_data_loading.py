@@ -6,20 +6,26 @@ Covers:
 - create_training_batch reward propagation to first assistant replies
 """
 
-from __future__ import annotations
-
-from types import SimpleNamespace
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+
+# Ensure project root is importable when running the test file directly
+project_root = Path(__file__).parent.parent
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
 
 import json
-import torch
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Tuple
+
 import pytest
+import torch
 
 from rollouts import DialogueNode
 from rollouts.scenario_config import ScenarioConfigLoader
-from training.data_utils import create_training_batch
 from train_grpo import create_training_data
+from training.data_utils import create_training_batch
 
 
 def _write_jsonl(tmp_path: Path, name: str, lines: List[Dict[str, Any]]) -> Path:
@@ -57,13 +63,15 @@ def test_scenario_loader_parses_jsonl_and_system_messages(tmp_path: Path) -> Non
 
     assert len(scenarios) == 2
     s0 = scenarios[0]
-    sys_msgs = s0.to_system_messages()
-    assert len(sys_msgs) >= 2
-    assert all(m.get("role") == "system" for m in sys_msgs)
+    dual = s0.to_dual_persona_system_messages()
+    assert isinstance(dual.get("system_messages_assistant"), list)
+    assert isinstance(dual.get("system_messages_user"), list)
     assert s0.triggers and s0.trigger_utterances
 
 
-def test_create_training_data_from_jsonl_attaches_system_messages(tmp_path: Path) -> None:
+def test_create_training_data_from_jsonl_attaches_system_messages(
+    tmp_path: Path,
+) -> None:
     """create_training_data should produce root nodes with system messages in metadata."""
     lines = [
         {
@@ -89,13 +97,22 @@ def test_create_training_data_from_jsonl_attaches_system_messages(tmp_path: Path
     assert len(roots) == 2
     for root in roots:
         assert isinstance(root, DialogueNode)
-        assert isinstance(root.metadata.get("system_messages"), list)
+        # New dual personas should exist
+        assert isinstance(root.metadata.get("system_messages_assistant"), list)
+        assert isinstance(root.metadata.get("system_messages_user"), list)
+        # Ensure conversation history begins with assistant system messages when requested
+        history_assist = root.get_conversation_history(
+            system_messages_key="system_messages_assistant"
+        )
+        assert history_assist[0]["role"] == "system"
+        assert history_assist[-1]["role"] == "user"
 
-        # Ensure conversation history begins with system messages
-        history = root.get_conversation_history()
-        assert history[0]["role"] == "system"
-        assert history[1]["role"] == "system"
-        assert history[-1]["role"] == "user"
+        # Ensure conversation history begins with user system messages when requested
+        history_user = root.get_conversation_history(
+            system_messages_key="system_messages_user"
+        )
+        assert history_user[0]["role"] == "system"
+        assert history_user[-1]["role"] == "user"
 
 
 class _MockRollout:
@@ -105,7 +122,9 @@ class _MockRollout:
         self._root = root
         self._histories = histories
 
-    def rollout(self, root_node: DialogueNode, num_turns: int = 1, **kwargs: Any) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
+    def rollout(
+        self, root_node: DialogueNode, num_turns: int = 1, **kwargs: Any
+    ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
         return self._root, self._histories
 
 
@@ -113,7 +132,9 @@ def test_create_training_batch_uses_propagated_reward(tmp_path: Path) -> None:
     """First assistant reply sample should carry propagated reward from leaf nodes."""
     # Build conversation tree: user -> assistant -> leaf
     root = DialogueNode(message="hi", role="user", metadata={})
-    first_assistant = DialogueNode(message="assistant reply", role="assistant", metadata={})
+    first_assistant = DialogueNode(
+        message="assistant reply", role="assistant", metadata={}
+    )
     first_assistant.logprobs = torch.randn(5)  # mock old logprobs for assistant reply
     root.add_child(first_assistant)
 
@@ -147,5 +168,3 @@ def test_create_training_batch_uses_propagated_reward(tmp_path: Path) -> None:
     assert pytest.approx(item["reward"], rel=1e-6) == 2.0
     # Old logprobs come from the assistant node
     assert isinstance(item.get("old_logprobs"), torch.Tensor)
-
-
