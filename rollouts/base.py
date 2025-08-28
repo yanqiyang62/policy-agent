@@ -1,39 +1,31 @@
 """Base rollout class for dialogue tree search."""
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
 from .dialogue_node import DialogueNode
 
-
-class ModelInterface(Protocol):
-    """Protocol for models used in rollout.
+# Import the new model interface from the models module
+try:
+    from ..models.base import ModelInterface
+except ImportError:
+    # Fallback for backward compatibility during transition
+    from typing import Protocol
     
-    Models should implement this interface to be compatible with rollout search.
-    """
-    
-    def generate_response(
-        self,
-        conversation_history: List[Dict[str, str]],
-        max_length: int = 512,
-        temperature: float = 1.0,
-        top_p: float = 1.0,
-        **kwargs: Any
-    ) -> Tuple[str, Optional[torch.Tensor]]:
-        """Generate a response given conversation history.
+    class ModelInterface(Protocol):
+        """Protocol for models used in rollout."""
         
-        Args:
-            conversation_history: List of {"role": str, "content": str}
-            max_length: Maximum token length for generation
-            temperature: Sampling temperature 
-            top_p: Top-p sampling parameter
-            **kwargs: Additional generation parameters
-            
-        Returns:
-            Tuple of (generated_text, logprobs_tensor_or_none)
-        """
-        ...
+        def generate_response(
+            self,
+            conversation_history: List[Dict[str, str]],
+            max_length: int = 512,
+            temperature: float = 1.0,
+            top_p: float = 1.0,
+            **kwargs: Any
+        ) -> Tuple[str, Optional[torch.Tensor]]:
+            """Generate a response given conversation history."""
+            ...
 
 
 class TerminationCondition(ABC):

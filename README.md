@@ -1,92 +1,265 @@
-# Policy-Agent
+# Policy Agent
 
+一个灵活的对话策略优化框架，支持多种模型类型、rollout方法和Group Relative Policy Optimization (GRPO)训练。
 
+## 🚀 新架构特性
 
-## Getting started
+- **统一模型接口**：支持在线训练模型、仅推理模型、OpenAI API模型
+- **DeepSpeed集成**：高效的大模型训练支持 
+- **灵活的Rollout系统**：Beam Search、Tree Search等多种策略
+- **GRPO损失函数**：组相对策略优化，提升训练效果
+- **混合模型策略**：可以组合使用不同类型的模型
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## 📦 安装
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+### 环境要求
 
-## Add your files
+- Python 3.8+
+- PyTorch 2.0+
+- CUDA 11.8+ (可选，用于GPU训练)
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
+### 安装依赖
 
+```bash
+git clone <repository-url>
+cd policy-agent
+pip install -r requirements.txt
 ```
-cd existing_repo
-git remote add origin http://git.100credit.cn/AILab/policy-agent.git
-git branch -M main
-git push -uf origin main
+
+## 🎯 快速开始
+
+### 基本使用示例
+
+```python
+from models import OnlineModel, InferenceModel
+from rollouts import BeamSearchRollout, DialogueNode
+from training import GRPOTrainer
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+# 1. 创建模型
+tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-small")
+model = AutoModelForCausalLM.from_pretrained("microsoft/DialoGPT-small")
+
+policy_model = OnlineModel(
+    name="policy",
+    model=model, 
+    tokenizer=tokenizer
+)
+
+# 2. 设置rollout
+rollout = BeamSearchRollout(
+    policy_model=policy_model,
+    beam_width=3
+)
+
+# 3. 创建训练器
+def my_reward_udf(node, conversation_history):
+    # Example UDF: simple length-based reward
+    return min(len(node.message.split()) / 20.0, 2.0)
+
+trainer = GRPOTrainer(
+    policy_model=policy_model,
+    rollout=rollout,
+    reward_function=my_reward_udf,   # or None
+    tokenizer=tokenizer
+)
+
+# 4. 训练
+train_nodes = [
+    DialogueNode("Hello, how can you help me?", "user"),
+    DialogueNode("Explain machine learning", "user"),
+    # ... 更多训练样本
+]
+
+results = trainer.train(
+    train_root_nodes=train_nodes,
+    num_epochs=3,
+    batch_size=4
+)
 ```
 
-## Integrate with your tools
+### 使用训练脚本
 
-- [ ] [Set up project integrations](http://git.100credit.cn/AILab/policy-agent/-/settings/integrations)
+```bash
+# Basic training (scenarios JSONL required)
+python train_grpo.py \
+    --policy_model_name microsoft/DialoGPT-small \
+    --scenarios_jsonl /abs/path/scenarios.jsonl \
+    --num_epochs 3 \
+    --batch_size 4 \
+    --use_deepspeed \
+    --zero_stage 2
 
-## Collaborate with your team
+# Different actor model
+python train_grpo.py \
+    --policy_model_name microsoft/DialoGPT-small \
+    --actor_model_type inference \
+    --actor_model_name microsoft/DialoGPT-medium \
+    --scenarios_jsonl /abs/path/scenarios.jsonl \
+    --use_deepspeed
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Automatically merge when pipeline succeeds](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+# OpenAI API actor
+python train_grpo.py \
+    --policy_model_name microsoft/DialoGPT-small \
+    --actor_model_type openai \
+    --openai_api_key your-api-key \
+    --openai_model gpt-3.5-turbo \
+    --scenarios_jsonl /abs/path/scenarios.jsonl
+```
 
-## Test and Deploy
+Optional reward function flags:
 
-Use the built-in continuous integration in GitLab.
+```bash
+# Sum of UDF + reward model function (both signatures: (node, history) -> float)
+python train_grpo.py \
+  --policy_model_name microsoft/DialoGPT-small \
+  --scenarios_jsonl /abs/path/scenarios.jsonl \
+  --reward_udf mypkg.my_rewards:user_defined_reward \
+  --reward_model_fn mypkg.my_rewards:reward_model_score
+```
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing(SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+## 🏗️ 架构说明
 
-***
+### 模型类型
 
-# Editing this README
+| 模型类型 | 描述 | 用途 |
+|---------|------|------|
+| `OnlineModel` | 支持训练更新的模型 | 策略模型训练 |
+| `InferenceModel` | 仅推理模型 | Actor模型、参考模型 |
+| `OpenAIModel` | OpenAI API模型 | 使用GPT系列模型 |
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thank you to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### 核心组件
 
-## Suggestions for a good README
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+- **DialogueNode**: 对话树节点，存储消息和元数据
+- **BaseRollout**: rollout基类，支持多种搜索策略
+- **GrpoLoss**: Group Relative Policy Optimization损失函数  
+- **GRPOTrainer**: 集成训练循环和DeepSpeed支持
 
-## Name
-Choose a self-explaining name for your project.
+### 训练流程
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+1. **数据生成**: 使用rollout从对话起点生成多轮对话树
+2. **奖励计算**: 为每个对话路径计算质量奖励
+3. **损失计算**: 使用GRPO损失函数优化策略
+4. **模型更新**: 通过DeepSpeed高效更新参数
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## 📖 详细文档
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+- [使用指南](USAGE.md) - 详细的使用说明和API文档
+- [示例代码](examples/) - 各种使用场景的示例代码
+- [训练脚本](train_grpo.py) - 完整的命令行训练工具
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+## 🔧 高级功能
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### DeepSpeed集成
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+```python
+from training.deepspeed_utils import setup_deepspeed_config
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+config = setup_deepspeed_config(
+    train_batch_size=16,
+    zero_stage=2,
+    fp16_enabled=True,
+    offload_optimizer=True
+)
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+trainer = GRPOTrainer(
+    # ... 其他参数
+    deepspeed_config=config
+)
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+### 自定义奖励函数
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+```python
+def custom_reward_function(node, conversation_history):
+    message = node.message.lower()
+    
+    # 基于长度和质量的奖励计算
+    length_reward = min(len(message.split()) / 20.0, 2.0)
+    quality_keywords = ["helpful", "detailed", "clear"]
+    keyword_reward = sum(1.0 for kw in quality_keywords if kw in message)
+    
+    return length_reward + keyword_reward
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+trainer = GRPOTrainer(
+    # ... 其他参数  
+    reward_function=custom_reward_function
+)
+```
 
-## License
-For open source projects, say how it is licensed.
+### 混合模型策略
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```python
+# 不同模型担任不同角色
+policy_model = OnlineModel(...)      # 要训练的策略模型
+actor_model = InferenceModel(...)    # 用于生成的Actor模型  
+reference_model = InferenceModel(...) # 用于KL约束的参考模型
+
+rollout = BeamSearchRollout(
+    policy_model=policy_model,
+    actor_model=actor_model  # 使用更强的模型生成
+)
+
+trainer = GRPOTrainer(
+    policy_model=policy_model,
+    rollout=rollout,
+    reference_model=reference_model,  # KL正则化
+    # ... 其他参数
+)
+```
+
+## 📊 性能优化
+
+### 内存优化
+
+- 使用DeepSpeed ZeRO Stage 2/3进行参数分片
+- 启用FP16/BF16混合精度训练
+- 使用梯度检查点减少激活内存
+
+### 计算优化
+
+- 调整批次大小和梯度累积步数
+- 使用适当的学习率和预热策略
+- 启用CPU offload缓解显存压力
+
+## 🚦 示例运行
+
+运行内置示例：
+
+```bash
+# 模型架构演示
+python examples/model_architecture_example.py
+
+# Rollout系统演示  
+python examples/rollout_example.py
+```
+
+## 🤝 贡献
+
+欢迎贡献代码和改进建议！
+
+1. Fork项目
+2. 创建功能分支 (`git checkout -b feature/amazing-feature`)
+3. 提交更改 (`git commit -m 'Add amazing feature'`)
+4. 推送分支 (`git push origin feature/amazing-feature`)
+5. 创建Pull Request
+
+## 📄 许可证
+
+本项目使用MIT许可证 - 详见 [LICENSE](LICENSE) 文件
+
+## 🆘 支持
+
+如果您遇到问题或有疑问：
+
+- 查看 [使用指南](USAGE.md)
+- 查看 [示例代码](examples/)
+- 提交 [Issue](../../issues)
+
+## ⭐ 致谢
+
+感谢所有为本项目做出贡献的开发者！
+
+---
+
+**注意**: 使用OpenAI API功能需要有效的API密钥。DeepSpeed功能需要兼容的GPU环境。

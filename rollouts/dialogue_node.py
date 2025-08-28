@@ -52,7 +52,12 @@ class DialogueNode:
         return child
     
     def get_conversation_history(self) -> List[Dict[str, str]]:
-        """Get full conversation history from root to this node."""
+        """Get full conversation history from root to this node.
+        
+        If the root metadata includes 'system_messages' (a list of system-role
+        messages), they will be prepended to the returned history to ensure
+        rollout and training receive proper context.
+        """
         history = []
         node = self
         
@@ -71,6 +76,19 @@ class DialogueNode:
                 "role": node.role,
                 "content": node.message
             })
+        
+        # Prepend system messages if present at root
+        if path:
+            root = path[0]
+            sys_msgs = (root.metadata or {}).get("system_messages")
+            if isinstance(sys_msgs, list) and all(isinstance(m, dict) for m in sys_msgs):
+                # Only include messages with required keys
+                cleaned = [
+                    {"role": m.get("role", "system"), "content": m.get("content", "")}
+                    for m in sys_msgs
+                    if m.get("content")
+                ]
+                history = cleaned + history
         
         return history
     

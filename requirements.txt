@@ -1,0 +1,26 @@
+torch>=2.0.0
+transformers>=4.30.0
+deepspeed>=0.10.0
+torch-audio  # For some transformers dependencies
+tokenizers>=0.13.0
+
+# For data handling
+numpy>=1.21.0
+pandas>=1.5.0
+
+# For logging and monitoring
+tqdm>=4.64.0
+wandb>=0.15.0
+
+# For OpenAI API integration
+openai>=1.0.0
+
+# Development and testing
+pytest>=7.0.0
+black>=22.0.0
+flake8>=5.0.0
+
+# Optional: For advanced features
+scikit-learn>=1.2.0  # For evaluation metrics
+matplotlib>=3.6.0    # For plotting
+seaborn>=0.12.0      # For visualization

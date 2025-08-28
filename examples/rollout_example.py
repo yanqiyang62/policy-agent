@@ -1,4 +1,4 @@
-"""Example usage of the rollout system for dialogue tree search."""
+"""Example usage of the rollout system with new model architecture."""
 
 import sys
 from pathlib import Path
@@ -18,16 +18,17 @@ from rollouts import (
 from rollouts.base import (
     MaxDepthTermination,
     RuleBasedTermination,
-    ModelInterface,
 )
 from rollouts.tree_search import SearchStrategy
+from models import OnlineModel, InferenceModel, OpenAIModel
+from models.base import BaseModel, ModelType
 
 
-class ExampleModel:
-    """Example model implementation for demonstration."""
+class MockModel(BaseModel):
+    """Mock model implementation for demonstration."""
     
     def __init__(self, name: str, persona: str = "helpful assistant"):
-        self.name = name
+        super().__init__(name, ModelType.INFERENCE)
         self.persona = persona
         self.generation_count = 0
         
