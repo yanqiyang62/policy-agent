@@ -152,24 +152,6 @@ def parse_args():
         default=None,
         help="Python path to reward model function: module:function",
     )
-
-
-def _import_callable(path: Optional[str]):
-    if not path:
-        return None
-    if ":" not in path:
-        raise ValueError("Callable path must be in 'module:function' format")
-    module_name, func_name = path.split(":", 1)
-    import importlib
-
-    mod = importlib.import_module(module_name)
-    fn = getattr(mod, func_name, None)
-    if fn is None or not callable(fn):
-        raise ValueError(
-            f"Function '{func_name}' not found or not callable in module '{module_name}'"
-        )
-    return fn
-
     # Scenario configuration (JSONL)
     parser.add_argument(
         "--scenarios_jsonl",
@@ -197,6 +179,24 @@ def _import_callable(path: Optional[str]):
     )
 
     return parser.parse_args()
+
+def _import_callable(path: Optional[str]):
+    if not path:
+        return None
+    if ":" not in path:
+        raise ValueError("Callable path must be in 'module:function' format")
+    module_name, func_name = path.split(":", 1)
+    import importlib
+
+    mod = importlib.import_module(module_name)
+    fn = getattr(mod, func_name, None)
+    if fn is None or not callable(fn):
+        raise ValueError(
+            f"Function '{func_name}' not found or not callable in module '{module_name}'"
+        )
+    return fn
+
+
 
 
 def setup_device(device: str) -> torch.device:
@@ -273,10 +273,14 @@ def create_actor_model(
 
     elif actor_type == "openai":
         print(f"Creating OpenAI Actor model: {openai_model}")
+        api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
+        if not api_key:
+            raise ValueError("OPENAI_API_KEY not set, please set OPENAI_API_KEY or --openai_api_key")
+        
         actor_model = OpenAIModel(
             name="actor_openai",
             model_name=openai_model,
-            api_key=openai_api_key,
+            api_key=api_key,
             base_url=openai_base_url,
             max_tokens=512,
             **kwargs,

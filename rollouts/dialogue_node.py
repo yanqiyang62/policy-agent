@@ -195,6 +195,25 @@ class DialogueNode:
             count += child.count_descendants()
         return count
 
+    def count_paths(self) -> int:
+        """Count total number of path from this node to all leaf nodes."""
+        if not self.children:
+            return 1
+        count = 0
+        for child in self.children:
+            count += child.count_paths()
+        return count
+
+    def visualize_tree(self, prefix: str = "", is_last: bool = True):
+        """Visualize the conversation tree structure."""
+        connector = "└── " if is_last else "├── "
+        print(prefix + connector + f"[o] {self.role}: {self.message} (depth={self.depth})")
+
+        new_prefix = prefix + ("    " if is_last else "│   ")
+        for i, child in enumerate(self.children):
+            is_last_child = (i == len(self.children) - 1)
+            child.visualize_tree(new_prefix, is_last_child)
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert node to dictionary representation."""
         return {

@@ -78,13 +78,13 @@ class ScenarioConfig:
         """Build separated system messages for user-persona and assistant-persona.
 
         Returns a dict with keys:
-          - 'system_messages_user': system messages emphasizing the customer persona
-          - 'system_messages_assistant': system messages emphasizing the seller/assistant persona
+          - 'system_messages_user': list of system messages emphasizing the customer persona
+          - 'system_messages_assistant': list of system messages emphasizing the seller/assistant persona
         """
-        # Base system prompt shown to both sides
-        base_prompt = []
+        # System prompt is for assistant only, formatted as a system message
+        assistant_system_message = []
         if self.system_prompt:
-            base_prompt.append({"role": "system", "content": self.system_prompt})
+            assistant_system_message = [{"role": "system", "content": self.system_prompt}]
 
         # User/customer persona encoding
         user_bits: List[str] = [f"role: {self.customer_persona.role}"]
@@ -99,25 +99,17 @@ class ScenarioConfig:
                 f"{k}: {v}" for k, v in self.customer_persona.extras.items()
             )
             user_bits.append(f"extras: {extras_pairs}")
-        user_msg = {
+
+        # User/customer formatted as a system message
+        user_system_message = [{
             "role": "system",
             "content": "Customer Persona - " + "; ".join(user_bits),
-        }
+        }]
 
-        # Assistant/seller persona could be the same or provided via metadata at runtime
-        # Here we prepare a placeholder that downstream can override/extend via scenario metadata.
-        assistant_bits: List[str] = [
-            "role: sales agent",
-            "objective: promote product and close deal",
-        ]
-        assistant_msg = {
-            "role": "system",
-            "content": "Assistant Persona - " + "; ".join(assistant_bits),
-        }
-
+        # Return both as lists for consistency
         return {
-            "system_messages_user": base_prompt + [user_msg],
-            "system_messages_assistant": base_prompt + [assistant_msg],
+            "system_messages_user": user_system_message,
+            "system_messages_assistant": assistant_system_message,
         }
 
 
