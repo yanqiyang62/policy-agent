@@ -163,8 +163,7 @@ class OnlineModel(TrainableModel):
         attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Get sequence logprobs for training
-
+        """Get label token logprobs for training
         Args:
             input_ids: Input token ids
             attention_mask: Attention mask
@@ -177,7 +176,7 @@ class OnlineModel(TrainableModel):
         outputs = self.forward(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            labels=labels if labels is not None else input_ids,
+            use_cache=False
         )
 
         # Calculate logprobs
@@ -188,11 +187,13 @@ class OnlineModel(TrainableModel):
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
 
+            valid = (shift_labels != -100) & (shift_labels != self.tokenizer.pad_token_id) 
+            safe_labels = shift_labels.masked_fill(~valid, 0).long() 
+
             logprobs = F.log_softmax(shift_logits, dim=-1)
-            # Collect logprobs for corresponding labels
-            token_logprobs = logprobs.gather(
-                dim=-1, index=shift_labels.unsqueeze(-1)
-            ).squeeze(-1)
+            token_logprobs = logprobs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+            token_logprobs = token_logprobs * valid.to(token_logprobs.dtype)
+
         else:
             # Otherwise return logprobs for all tokens
             logprobs = F.log_softmax(logits, dim=-1)

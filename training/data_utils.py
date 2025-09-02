@@ -85,9 +85,17 @@ class RolloutDataCollator:
             max_length=self.max_length,
             pad_to_multiple_of=self.pad_to_multiple_of,
         )
+        prompt_encodings = self.tokenizer(
+            input_texts,
+            max_length=self.max_length,
+        )
         
         # Create labels (target sequences for loss calculation)
         labels = full_encodings.input_ids.clone()
+        # Mask out the prompt tokens for labels
+        for i, prompt_ids in enumerate(prompt_encodings.input_ids):
+            prompt_len = len(prompt_ids)
+            labels[i, :prompt_len] = -100
         
         # Store formatted prompts for response logprob computation during training
         formatted_prompts = []

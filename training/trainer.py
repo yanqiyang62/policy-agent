@@ -739,19 +739,12 @@ class GRPOTrainer:
                     training_batch[key] = training_batch[key].to(
                         self.policy_model.device
                     )
-
+                    
             # Compute response-only logprobs for current policy
-            current_response_logprobs = []
-            for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
-                response_logprobs = self.policy_model.compute_response_logprobs(
-                    prompt, response
-                )
-                current_response_logprobs.append(response_logprobs)
-            
-            # Pad to same length for batching
-            from torch.nn.utils.rnn import pad_sequence
-            current_logprobs = pad_sequence(
-                current_response_logprobs, batch_first=True, padding_value=0.0
+            current_logprobs = self.policy_model.get_logprobs(
+                input_ids=training_batch["input_ids"],
+                attention_mask=training_batch["attention_mask"],
+                labels=training_batch["labels"],
             )
 
             # Calculate reference logprobs (if reference model provided)
