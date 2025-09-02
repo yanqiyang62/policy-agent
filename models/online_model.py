@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
+
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from .base import TrainableModel
@@ -194,6 +196,13 @@ class OnlineModel(TrainableModel):
             token_logprobs = logprobs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
             token_logprobs = token_logprobs * valid.to(token_logprobs.dtype)
 
+            # 逐样本提取 response 段（不等长）
+            token_logprobs_response_only_list = [ token_logprobs[i, valid[i]] for i in range(token_logprobs.size(0)) ]  # list of [L_i]
+
+            # pad 到同长度
+            token_logprobs_response_padding = pad_sequence(token_logprobs_response_only_list, batch_first=True, padding_value=0.0)  # [B, L_max]                               # [B, L_max] bool
+
+            token_logprobs = token_logprobs_response_padding
         else:
             # Otherwise return logprobs for all tokens
             logprobs = F.log_softmax(logits, dim=-1)
