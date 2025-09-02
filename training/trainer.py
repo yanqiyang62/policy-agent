@@ -739,12 +739,21 @@ class GRPOTrainer:
                     training_batch[key] = training_batch[key].to(
                         self.policy_model.device
                     )
-                    
-            # Compute response-only logprobs for current policy
-            current_logprobs = self.policy_model.get_logprobs(
-                input_ids=training_batch["input_ids"],
-                attention_mask=training_batch["attention_mask"],
-                labels=training_batch["labels"],
+
+
+            # Get old policy logprobs from rollout time (step 7 in algorithm)
+            # old_logprobs = training_batch.get("old_logprobs")
+
+            # Compute old logprobs for each response
+            old_logprobs_list = []
+            for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
+                old_logprobs_list.append(
+                    self.policy_model.compute_response_logprobs(prompt, response)
+                )
+            # Pad old logprobs to the same length
+            from torch.nn.utils.rnn import pad_sequence
+            old_logprobs = pad_sequence(
+                old_logprobs_list, batch_first=True, padding_value=0.0
             )
 
             # Calculate reference logprobs (if reference model provided)
@@ -761,16 +770,19 @@ class GRPOTrainer:
                             ref_response_logprobs, batch_first=True, padding_value=0.0
                         )
 
-            # Get old policy logprobs from rollout time (step 7 in algorithm)
-            old_logprobs = training_batch.get("old_logprobs")
-            if old_logprobs is None:
-                # Fallback: use current policy as old policy (first iteration case)
-                old_logprobs = current_logprobs.detach()
-
             # GRPO iteration loop (step 10: for GRPO iteration = 1, ..., μ do)
             grpo_iterations = getattr(self, 'grpo_iterations_per_step', 1)
             
             for grpo_iter in range(grpo_iterations):
+                # Compute response-only logprobs for current policy
+                # if grpo_iterations == 1, old_logprobs is the same as current_logprobs
+                # current_logprobs should not be detached
+                current_logprobs = self.policy_model.get_logprobs(
+                    input_ids=training_batch["input_ids"],
+                    attention_mask=training_batch["attention_mask"],
+                    labels=training_batch["labels"],
+                )
+
                 # Calculate GRPO loss (step 11: Update policy model by maximizing GRPO objective)
                 loss_outputs = self.grpo_loss(
                     logprobs=current_logprobs,
