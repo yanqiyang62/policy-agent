@@ -15,7 +15,7 @@ class GrpoLoss(BaseLoss):
     reference policy.
 
     Inputs are token-level; per-sequence advantages are broadcast to tokens,
-    token-level surrogates are masked-mean reduced to sequence level, then
+    token-level surrogates are reduced to sequence level, then
     averaged per group.
     """
 
@@ -79,8 +79,6 @@ class GrpoLoss(BaseLoss):
             Sequence-level reward per sample (one reward per answer/response).
         group_ids: Tensor[N]
             Group id per sequence (e.g., same question id across multiple answers).
-        mask: Optional[Tensor[N, T]]
-            1/0 or bool mask for valid tokens when reducing to sequence means.
         ref_logprobs: Optional[Tensor[N, T]]
             Token-level log-probabilities under reference policy. If provided
             with ``kl_coef>0``, uses the unbiased estimator (Schulman, 2020):
@@ -150,14 +148,14 @@ class GrpoLoss(BaseLoss):
                 )
             delta = ref_logprobs - logprobs  # log π_ref − log π_θ
             kl_tokens = torch.exp(delta) - delta - 1.0
-            kl_masked_mean = (kl_tokens * mask_f).sum() / mask_f.sum().clamp_min(1.0)
+            kl_masked_mean = kl_tokens.mean()  # Average over all tokens
             kl_loss = kl_coef * kl_masked_mean
         elif kl_coef > 0.0 and kl_values is not None:
             if kl_values.shape != logprobs.shape:
                 raise ValueError(
                     "kl_values must have the same shape as logprobs when provided"
                 )
-            kl_masked_mean = (kl_values * mask_f).sum() / mask_f.sum().clamp_min(1.0)
+            kl_masked_mean = kl_values.mean()  # Average over all tokens
             kl_loss = kl_coef * kl_masked_mean
         else:
             kl_loss = torch.zeros((), device=logprobs.device, dtype=logprobs.dtype)
@@ -169,9 +167,6 @@ class GrpoLoss(BaseLoss):
             "policy_loss": policy_loss.detach(),
             "kl_loss": kl_loss.detach(),
             "advantages": advantages.detach(),
-            "ratio_mean": (ratios * mask_f)
-            .sum()
-            .div(mask_f.sum().clamp_min(1.0))
-            .detach(),
+            "ratio_mean": ratios.mean().detach(),  # Average over all tokens
             "num_groups": torch.tensor(num_groups, device=logprobs.device),
         }

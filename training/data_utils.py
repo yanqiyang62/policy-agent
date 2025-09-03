@@ -268,7 +268,9 @@ def compute_rewards_from_tree(
         
         # If reward propagation is enabled, use average of child rewards
         if propagate_rewards and child_rewards:
-            propagated_reward = sum(child_rewards) / len(child_rewards)
+            # Include current node's reward in propagation calculation
+            all_rewards = [reward] + child_rewards
+            propagated_reward = sum(all_rewards) / len(all_rewards)
             node.metadata["propagated_reward"] = propagated_reward
             return propagated_reward
         else:
