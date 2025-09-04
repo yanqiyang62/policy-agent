@@ -85,6 +85,9 @@ def parse_args():
         help="Rollout type",
     )
     parser.add_argument(
+        "--rollout_sampling", action="store_true", help="Whether to use sampling in rollout"
+    )
+    parser.add_argument(
         "--num_turns", type=int, default=3, help="Number of dialogue turns per rollout"
     )
     parser.add_argument(
@@ -297,6 +300,7 @@ def create_rollout(
     actor_model,
     beam_width: int,
     max_depth: int,
+    rollout_sampling: bool = False,
     **kwargs,
 ):
     """Create Rollout instance"""
@@ -334,6 +338,7 @@ def create_rollout(
             termination_conditions=termination_conditions,
             beam_width=beam_width,
             generation_config={"temperature": 0.6, "top_p": 0.5},
+            rollout_sampling=rollout_sampling,
         )
     else:
         raise ValueError(
@@ -418,7 +423,7 @@ def main():
 
     # Create Rollout
     rollout = create_rollout(
-        args.rollout_type, policy_model, actor_model, args.beam_width, args.max_depth
+        args.rollout_type, policy_model, actor_model, args.beam_width, args.max_depth, args.rollout_sampling
     )
 
     # DeepSpeed configuration

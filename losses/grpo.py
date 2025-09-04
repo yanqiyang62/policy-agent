@@ -139,6 +139,9 @@ class GrpoLoss(BaseLoss):
             group_mean_sum = group_mean_sum + surr_seq[gmask].mean()
         num_groups = unique_groups.numel()
         policy_loss = -group_mean_sum / max(num_groups, 1)
+        # QUOTE:
+        # policy loss is zero at the beginning of training
+        # https://github.com/huggingface/open-r1/issues/239#issuecomment-2645845233
 
         # KL regularization (optional). Prefer unbiased estimator with ref_logprobs when available.
         if kl_coef > 0.0 and ref_logprobs is not None:

@@ -75,7 +75,7 @@ class OnlineModel(TrainableModel):
         top_p: float = 1.0,
         return_logprobs: bool = True,
         **kwargs: Any,
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response
 
         Args:
@@ -87,7 +87,7 @@ class OnlineModel(TrainableModel):
             **kwargs: Other parameters
 
         Returns:
-            (Generated text, logprobs tensor or None)
+            List of (Generated text, logprobs tensor or None) tuples
         """
         # Build input text
         input_text = self._format_conversation(conversation_history)
@@ -101,6 +101,10 @@ class OnlineModel(TrainableModel):
             max_length=max_length,
         ).to(self.device)
 
+        # sampling mode, generate num_responses responses
+        num_responses = kwargs.get("num_responses", 1)
+        kwargs.pop("num_responses", None)
+
         # Generation config
         gen_config = {
             "max_new_tokens": min(self.max_new_tokens, max_length),
@@ -111,6 +115,7 @@ class OnlineModel(TrainableModel):
             "eos_token_id": self.tokenizer.eos_token_id,
             "return_dict_in_generate": True,
             "output_scores": return_logprobs,
+            "num_return_sequences": num_responses,
             **kwargs,
         }
 
@@ -127,24 +132,31 @@ class OnlineModel(TrainableModel):
                     **gen_config,
                 )
 
-            # Extract generated sequence
+            # Extract generated sequences (may be multiple)
             generated_ids = outputs.sequences
             input_length = inputs.input_ids.shape[1]
-            generated_tokens = generated_ids[0, input_length:]
+            responses = []
 
-            # Decode generated text
-            generated_text = self.tokenizer.decode(
-                generated_tokens,
-                skip_special_tokens=True,
-                clean_up_tokenization_spaces=True,
-            )
+            for i in range(generated_ids.shape[0]):
+                generated_tokens = generated_ids[i, input_length:]
 
-            # Compute response logprobs directly from generation scores (no extra forward)
-            response_logprobs = None
-            if return_logprobs and hasattr(outputs, "scores") and outputs.scores:
-                response_logprobs = self._compute_logprobs(outputs.scores, generated_tokens)
+                # Decode generated text
+                generated_text = self.tokenizer.decode(
+                    generated_tokens,
+                    skip_special_tokens=True,
+                    clean_up_tokenization_spaces=True,
+                )
 
-            return generated_text, response_logprobs
+                # Compute response logprobs for each sequence if needed
+                response_logprobs = None
+                if return_logprobs and hasattr(outputs, "scores") and outputs.scores:
+                    response_logprobs = self._compute_logprobs(
+                        outputs.scores, generated_tokens
+                    )
+                
+                responses.append((generated_text, response_logprobs))
+
+            return responses
 
         finally:
             # Restore original training state
@@ -176,9 +188,7 @@ class OnlineModel(TrainableModel):
         """
         # Forward pass to get logits
         outputs = self.forward(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False
+            input_ids=input_ids, attention_mask=attention_mask, use_cache=False
         )
 
         # Calculate logprobs
@@ -189,18 +199,24 @@ class OnlineModel(TrainableModel):
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
 
-            valid = (shift_labels != -100) & (shift_labels != self.tokenizer.pad_token_id) 
-            safe_labels = shift_labels.masked_fill(~valid, 0).long() 
+            valid = (shift_labels != -100) & (
+                shift_labels != self.tokenizer.pad_token_id
+            )
+            safe_labels = shift_labels.masked_fill(~valid, 0).long()
 
             logprobs = F.log_softmax(shift_logits, dim=-1)
             token_logprobs = logprobs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
             token_logprobs = token_logprobs * valid.to(token_logprobs.dtype)
 
             # 逐样本提取 response 段（不等长）
-            token_logprobs_response_only_list = [ token_logprobs[i, valid[i]] for i in range(token_logprobs.size(0)) ]  # list of [L_i]
+            token_logprobs_response_only_list = [
+                token_logprobs[i, valid[i]] for i in range(token_logprobs.size(0))
+            ]  # list of [L_i]
 
             # pad 到同长度
-            token_logprobs_response_padding = pad_sequence(token_logprobs_response_only_list, batch_first=True, padding_value=0.0)  # [B, L_max]                               # [B, L_max] bool
+            token_logprobs_response_padding = pad_sequence(
+                token_logprobs_response_only_list, batch_first=True, padding_value=0.0
+            )  # [B, L_max]                               # [B, L_max] bool
 
             token_logprobs = token_logprobs_response_padding
         else:
@@ -344,66 +360,65 @@ class OnlineModel(TrainableModel):
                 logprobs_list.append(logprob)
 
         return torch.stack(logprobs_list) if logprobs_list else torch.tensor([])
-    
+
     def compute_response_logprobs(
-        self,
-        prompt: str,
-        response: str,
-        max_length: int = 512
+        self, prompt: str, response: str, max_length: int = 512
     ) -> torch.Tensor:
         """Compute logprobs for a response given prompt using teacher forcing.
-        
+
         Args:
             prompt: Input prompt text
             response: Response text to compute logprobs for
             max_length: Maximum sequence length
-            
+
         Returns:
             Response-only logprobs tensor [response_length]
         """
         # Format full sequence
         full_text = prompt + response
-        
+
         # Tokenize
         full_inputs = self.tokenizer(
             full_text,
             return_tensors="pt",
             padding=False,
             truncation=True,
-            max_length=max_length
+            max_length=max_length,
         ).to(self.device)
-        
+
         prompt_inputs = self.tokenizer(
             prompt,
             return_tensors="pt",
             padding=False,
             truncation=True,
-            max_length=max_length
+            max_length=max_length,
         ).to(self.device)
-        
+
         prompt_length = prompt_inputs.input_ids.shape[1]
-        
+
         # Forward pass
         with torch.no_grad():
             outputs = self.forward(
                 input_ids=full_inputs.input_ids,
                 attention_mask=full_inputs.attention_mask,
-                labels=full_inputs.input_ids
+                labels=full_inputs.input_ids,
             )
-        
+
         # Extract response logprobs
         logits = outputs.logits
         shift_logits = logits[..., :-1, :].contiguous()
         shift_labels = full_inputs.input_ids[..., 1:].contiguous()
-        
+
         token_logprobs = F.log_softmax(shift_logits, dim=-1)
         all_logprobs = token_logprobs.gather(
             dim=-1, index=shift_labels.unsqueeze(-1)
-        ).squeeze(-1)  # [1, seq_len-1]
-        
+        ).squeeze(
+            -1
+        )  # [1, seq_len-1]
+
         # Extract only response portion (from prompt_length onward)
-        response_logprobs = all_logprobs[0, prompt_length-1:]  # Adjust for shift
-        
+        response_logprobs = all_logprobs[0, prompt_length - 1 :]  # Adjust for shift
+
         return response_logprobs
 
     def save_model(self, save_path: str) -> None:

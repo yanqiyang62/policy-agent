@@ -153,6 +153,7 @@ class BaseRollout(ABC):
         conversation_history: List[Dict[str, str]],
         model: Optional[ModelInterface] = None,
         num_responses: int = 1,
+        sampling: bool = False,
         **gen_kwargs: Any,
     ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate multiple responses for a conversation.
@@ -161,6 +162,7 @@ class BaseRollout(ABC):
             conversation_history: Current conversation
             model: Model to use (defaults to actor_model)
             num_responses: Number of responses to generate
+            sampling: Whether to generate multiple responses (True) or just one (False)
             **gen_kwargs: Override generation config
 
         Returns:
@@ -169,9 +171,18 @@ class BaseRollout(ABC):
         config = {**self.default_gen_config, **gen_kwargs}
 
         responses = []
-        for _ in range(num_responses):
-            response, logprobs = model.generate_response(conversation_history, **config)
-            responses.append((response, logprobs))
+
+        generate_iteration = 1 if sampling else num_responses
+
+        for _ in range(generate_iteration):
+            if not sampling:
+                # non-sampling mode, generate 1 response
+                result = model.generate_response(conversation_history, **config)
+            else:
+                # sampling mode, generate num_responses responses
+                result = model.generate_response(conversation_history, num_responses=num_responses, **config)
+            
+            responses += result
 
         return responses
 
@@ -180,6 +191,7 @@ class BaseRollout(ABC):
         node: DialogueNode,
         num_responses: int = 1,
         model: Optional[ModelInterface] = None,
+        sampling: bool = False,
         **gen_kwargs: Any,
     ) -> List[DialogueNode]:
         """Expand a node by generating child responses.
@@ -238,6 +250,7 @@ class BaseRollout(ABC):
             normalized_history,
             model=model_to_use,
             num_responses=num_responses,
+            sampling=sampling,
             **gen_kwargs,
         )
 

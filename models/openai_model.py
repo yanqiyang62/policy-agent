@@ -82,7 +82,7 @@ class OpenAIModel(ReadOnlyModel):
         temperature: float = 1.0,
         top_p: float = 1.0,
         **kwargs: Any,
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response
 
         Args:
@@ -93,8 +93,14 @@ class OpenAIModel(ReadOnlyModel):
             **kwargs: Other parameters
 
         Returns:
-            (生成的文本, None) - OpenAI API不返回logprobs
+            List of (生成的文本, None) tuples - OpenAI API不返回logprobs
         """
+
+        # sampling mode, generate num_responses responses
+        num_responses = kwargs.get("num_responses", 1)
+        kwargs["n"] = num_responses
+        kwargs.pop("num_responses", None)
+
         if self.async_mode:
             # Async mode needs to run in event loop
             try:
@@ -111,7 +117,7 @@ class OpenAIModel(ReadOnlyModel):
                         )
                     )
                     # Note: cannot directly await here, needs external processing
-                    return "Async generation started", None
+                    return [("Async generation started", None)]
                 else:
                     return loop.run_until_complete(
                         self._async_generate_response(
@@ -139,7 +145,7 @@ class OpenAIModel(ReadOnlyModel):
         temperature: float = 1.0,
         top_p: float = 1.0,
         **kwargs: Any,
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response synchronously"""
 
         # Prepare request args
@@ -166,12 +172,19 @@ class OpenAIModel(ReadOnlyModel):
                 if hasattr(response, "usage") and response.usage:
                     self.total_tokens_used += response.usage.total_tokens
 
-                # Extract generated text
-                if response.choices and response.choices[0].message:
-                    generated_text = response.choices[0].message.content
-                    return generated_text.strip() if generated_text else "", None
+                # Extract generated text - support multiple responses
+                if response.choices:
+                    responses = []
+                    for choice in response.choices:
+                        if choice.message and choice.message.content:
+                            responses.append((choice.message.content.strip(), None))
+                    
+                    if responses:
+                        return responses
+                    else:
+                        return [("No responses generated", None)]
                 else:
-                    return "No response generated", None
+                    return [("No response generated", None)]
 
             except openai.RateLimitError as e:
                 if attempt < self.max_retries - 1:
@@ -180,14 +193,14 @@ class OpenAIModel(ReadOnlyModel):
                     time.sleep(wait_time)
                     continue
                 else:
-                    return f"Rate limit exceeded: {str(e)}", None
+                    return [(f"Rate limit exceeded: {str(e)}", None)]
 
             except openai.APITimeoutError as e:
                 if attempt < self.max_retries - 1:
                     print(f"Request timeout, retrying... (attempt {attempt + 1})")
                     continue
                 else:
-                    return f"Request timeout: {str(e)}", None
+                    return [(f"Request timeout: {str(e)}", None)]
 
             except openai.APIError as e:
                 if attempt < self.max_retries - 1:
@@ -195,12 +208,12 @@ class OpenAIModel(ReadOnlyModel):
                     time.sleep(1)
                     continue
                 else:
-                    return f"API error: {str(e)}", None
+                    return [(f"API error: {str(e)}", None)]
 
             except Exception as e:
-                return f"Unexpected error: {str(e)}", None
+                return [(f"Unexpected error: {str(e)}", None)]
 
-        return "Failed to generate response after all retries", None
+        return [("Failed to generate response after all retries", None)]
 
     async def _async_generate_response(
         self,
@@ -209,11 +222,11 @@ class OpenAIModel(ReadOnlyModel):
         temperature: float = 1.0,
         top_p: float = 1.0,
         **kwargs: Any,
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response asynchronously"""
 
         if not self.async_client:
-            return "Async client not initialized", None
+            return [("Async client not initialized", None)]
 
         # Prepare request args
         request_params = {
@@ -241,12 +254,19 @@ class OpenAIModel(ReadOnlyModel):
                 if hasattr(response, "usage") and response.usage:
                     self.total_tokens_used += response.usage.total_tokens
 
-                # Extract generated text
-                if response.choices and response.choices[0].message:
-                    generated_text = response.choices[0].message.content
-                    return generated_text.strip() if generated_text else "", None
+                # Extract generated text - support multiple responses
+                if response.choices:
+                    responses = []
+                    for choice in response.choices:
+                        if choice.message and choice.message.content:
+                            responses.append((choice.message.content.strip(), None))
+                    
+                    if responses:
+                        return responses
+                    else:
+                        return [("No responses generated", None)]
                 else:
-                    return "No response generated", None
+                    return [("No response generated", None)]
 
             except openai.RateLimitError as e:
                 if attempt < self.max_retries - 1:
@@ -255,14 +275,14 @@ class OpenAIModel(ReadOnlyModel):
                     await asyncio.sleep(wait_time)
                     continue
                 else:
-                    return f"Rate limit exceeded: {str(e)}", None
+                    return [(f"Rate limit exceeded: {str(e)}", None)]
 
             except openai.APITimeoutError as e:
                 if attempt < self.max_retries - 1:
                     print(f"Request timeout, retrying... (attempt {attempt + 1})")
                     continue
                 else:
-                    return f"Request timeout: {str(e)}", None
+                    return [(f"Request timeout: {str(e)}", None)]
 
             except openai.APIError as e:
                 if attempt < self.max_retries - 1:
@@ -270,12 +290,12 @@ class OpenAIModel(ReadOnlyModel):
                     await asyncio.sleep(1)
                     continue
                 else:
-                    return f"API error: {str(e)}", None
+                    return [(f"API error: {str(e)}", None)]
 
             except Exception as e:
-                return f"Unexpected error: {str(e)}", None
+                return [(f"Unexpected error: {str(e)}", None)]
 
-        return "Failed to generate response after all retries", None
+        return [("Failed to generate response after all retries", None)]
 
     async def async_generate_response(
         self,
@@ -284,7 +304,7 @@ class OpenAIModel(ReadOnlyModel):
         temperature: float = 1.0,
         top_p: float = 1.0,
         **kwargs: Any,
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Public interface for asynchronous response generation"""
         if not self.async_client:
             raise RuntimeError("Async mode not enabled")

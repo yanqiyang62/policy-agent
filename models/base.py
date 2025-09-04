@@ -36,7 +36,7 @@ class ModelInterface(Protocol):
         temperature: float = 1.0,
         top_p: float = 1.0,
         **kwargs: Any
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response
 
         Args:
@@ -47,7 +47,7 @@ class ModelInterface(Protocol):
             **kwargs: Other generation parameters
 
         Returns:
-            (Generated text, logprobs tensor or None)
+            List of (Generated text, logprobs tensor or None) tuples
         """
         ...
 
@@ -91,7 +91,7 @@ class BaseModel(ABC):
         temperature: float = 1.0,
         top_p: float = 1.0,
         **kwargs: Any
-    ) -> Tuple[str, Optional[torch.Tensor]]:
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response - must be implemented by subclasses"""
         pass
 

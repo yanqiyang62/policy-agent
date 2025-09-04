@@ -29,6 +29,7 @@ class BeamSearchRollout(BaseRollout):
         termination_conditions: Optional[List[TerminationCondition]] = None,
         beam_width: int = 4,
         generation_config: Optional[Dict[str, Any]] = None,
+        rollout_sampling: bool = False,
         expand_all_nodes: bool = True,
         score_function: Optional[callable] = None,
     ):
@@ -51,6 +52,7 @@ class BeamSearchRollout(BaseRollout):
             generation_config=generation_config,
         )
 
+        self.rollout_sampling = rollout_sampling
         self.beam_width = beam_width
         self.expand_all_nodes = expand_all_nodes
         # Do not provide a default score function; require user implementation for beam.
@@ -110,6 +112,9 @@ class BeamSearchRollout(BaseRollout):
         """
         candidates = []
 
+        # sampling mode, generate num_responses responses
+        rollout_sampling = self.rollout_sampling
+
         for node in beam:
             # Skip terminal nodes
             if node.is_terminal:
@@ -118,7 +123,10 @@ class BeamSearchRollout(BaseRollout):
 
             # Expand node
             children = self.expand_node(
-                node, num_responses=responses_per_turn, **gen_kwargs
+                node,
+                num_responses=responses_per_turn,
+                sampling=rollout_sampling,
+                **gen_kwargs,
             )
 
             # Add children as candidates
