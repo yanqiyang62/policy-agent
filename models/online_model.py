@@ -1,10 +1,12 @@
 """Online model implementation - model that participates in training updates"""
 
 from typing import Any, Dict, List, Optional, Tuple, Union
+import os
 
 import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
+from safetensors.torch import save_file
 
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
@@ -196,8 +198,10 @@ class OnlineModel(TrainableModel):
 
         if labels is not None:
             # If labels provided, calculate logprobs for corresponding positions
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
+            # shift_logits = logits[..., :-1, :].contiguous()
+            # shift_labels = labels[..., 1:].contiguous()
+            shift_logits = logits[..., :-1, :]
+            shift_labels = labels[..., 1:]
 
             valid = (shift_labels != -100) & (
                 shift_labels != self.tokenizer.pad_token_id
@@ -406,8 +410,10 @@ class OnlineModel(TrainableModel):
 
         # Extract response logprobs
         logits = outputs.logits
-        shift_logits = logits[..., :-1, :].contiguous()
-        shift_labels = full_inputs.input_ids[..., 1:].contiguous()
+        # shift_logits = logits[..., :-1, :].contiguous()
+        # shift_labels = full_inputs.input_ids[..., 1:].contiguous()
+        shift_logits = logits[..., :-1, :]
+        shift_labels = full_inputs.input_ids[..., 1:]
 
         token_logprobs = F.log_softmax(shift_logits, dim=-1)
         all_logprobs = token_logprobs.gather(
@@ -422,17 +428,32 @@ class OnlineModel(TrainableModel):
         return response_logprobs
 
     def save_model(self, save_path: str) -> None:
-        """Save model
+        """Save model in safetensors format only
 
         Args:
             save_path: Save path
         """
+        os.makedirs(save_path, exist_ok=True)
+        
         if self.is_deepspeed_enabled and self.deepspeed_engine:
-            self.deepspeed_engine.save_checkpoint(save_path)
+            # For DeepSpeed, get the model from engine
+            model = self.deepspeed_engine.module
+            
+            # Save model using save_pretrained with safetensors only
+            model.save_pretrained(
+                save_path,
+                safe_serialization=True  # This ensures only safetensors format
+            )
+            
         else:
-            # Save model and tokenizer
-            self.model.save_pretrained(save_path)
-            self.tokenizer.save_pretrained(save_path)
+            # For regular PyTorch model
+            self.model.save_pretrained(
+                save_path,
+                safe_serialization=True  # This ensures only safetensors format
+            )
+        
+        # Save tokenizer
+        self.tokenizer.save_pretrained(save_path)
 
     def load_model(self, load_path: str) -> None:
         """Load model

@@ -29,7 +29,7 @@ from .data_utils import (
     create_training_batch,
 )
 from .deepspeed_utils import initialize_deepspeed, save_deepspeed_checkpoint
-
+import torch, gc
 
 class RolloutDataset(Dataset):
     """Rollout dataset"""
@@ -540,6 +540,7 @@ class GRPOTrainer:
         eval_root_nodes: Optional[List[DialogueNode]] = None,
         kl_coef: float = 0.1,
         clip_coef: float = 0.2,
+        do_evaluation: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Start training with logging
@@ -601,7 +602,7 @@ class GRPOTrainer:
 
             # Evaluation
             eval_metrics = {}
-            if eval_root_nodes and (epoch + 1) % max(1, num_epochs // 3) == 0:
+            if eval_root_nodes and (epoch + 1) % max(1, num_epochs // 3) == 0 and do_evaluation:
                 eval_metrics = self._evaluate(
                     eval_root_nodes=eval_root_nodes,
                     num_turns=num_turns,
@@ -746,15 +747,16 @@ class GRPOTrainer:
 
             # Compute old logprobs for each response
             old_logprobs_list = []
-            for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
-                old_logprobs_list.append(
-                    self.policy_model.compute_response_logprobs(prompt, response)
-                )
-            # Pad old logprobs to the same length
             from torch.nn.utils.rnn import pad_sequence
-            old_logprobs = pad_sequence(
-                old_logprobs_list, batch_first=True, padding_value=0.0
-            )
+            with torch.no_grad():
+                for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
+                    old_logprobs_list.append(
+                        self.policy_model.compute_response_logprobs(prompt, response, self.max_length)
+                    )
+                # Pad old logprobs to the same length
+                old_logprobs = pad_sequence(
+                    old_logprobs_list, batch_first=True, padding_value=0.0
+                )
 
             # Calculate reference logprobs (if reference model provided)
             ref_logprobs = None
@@ -764,7 +766,7 @@ class GRPOTrainer:
                         ref_response_logprobs = []
                         for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
                             ref_response_logprobs.append(
-                                self.reference_model.compute_response_logprobs(prompt, response)
+                                self.reference_model.compute_response_logprobs(prompt, response, self.max_length)
                             )
                         ref_logprobs = pad_sequence(
                             ref_response_logprobs, batch_first=True, padding_value=0.0
@@ -777,6 +779,8 @@ class GRPOTrainer:
                 # Compute response-only logprobs for current policy
                 # if grpo_iterations == 1, old_logprobs is the same as current_logprobs
                 # current_logprobs should not be detached
+                self.deepspeed_engine.zero_grad()
+
                 current_logprobs = self.policy_model.get_logprobs(
                     input_ids=training_batch["input_ids"],
                     attention_mask=training_batch["attention_mask"],
@@ -794,6 +798,7 @@ class GRPOTrainer:
                     clip_coef=clip_coef,
                 )
 
+    
                 loss = loss_outputs["loss"]
 
                 # Backward pass
@@ -802,20 +807,6 @@ class GRPOTrainer:
                 # Update parameters
                 self.policy_model.step()
                 
-                # If multiple GRPO iterations, recompute current logprobs for next iteration
-                if grpo_iter < grpo_iterations - 1:
-                    current_response_logprobs = []
-                    for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
-                        response_logprobs = self.policy_model.compute_response_logprobs(
-                            prompt, response
-                        )
-                        current_response_logprobs.append(response_logprobs)
-                    
-                    from torch.nn.utils.rnn import pad_sequence
-                    current_logprobs = pad_sequence(
-                        current_response_logprobs, batch_first=True, padding_value=0.0
-                    )
-
             # Record metrics
             epoch_losses.append(loss.item())
             epoch_policy_losses.append(loss_outputs["policy_loss"].item())
@@ -835,6 +826,20 @@ class GRPOTrainer:
             # Log training step
             if self.global_step % self.logging_steps == 0:
                 self._log_training_step(loss_outputs, rewards)
+
+            # 显式释放GPU内存 - 在每个batch结束后清理
+            del batch_data, training_batch, old_logprobs, current_logprobs, loss_outputs
+            if ref_logprobs is not None:
+                del ref_logprobs
+            
+            # 强制垃圾回收和GPU缓存清理
+            import gc
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+
+
 
         return {
             "avg_loss": np.mean(epoch_losses),
@@ -969,9 +974,9 @@ class GRPOTrainer:
             }
             torch.save(state_dict, os.path.join(checkpoint_path, "training_state.pt"))
 
-        # Log checkpoint
-        if self.logger.enabled:
-            self.logger.log_artifact(checkpoint_dir, f"checkpoints/{tag}")
+        # 注释掉MLflow中的checkpoint保存 - 避免上传大模型文件
+        # if self.logger.enabled:
+            # self.logger.log_artifact(checkpoint_dir, f"checkpoints/{tag}")
 
         print(f"Checkpoint saved: {tag}")
 
@@ -980,7 +985,7 @@ class GRPOTrainer:
         best_model_dir = os.path.join(self.output_dir, "best_model")
         self.policy_model.save_model(best_model_dir)
 
-        # Log best model directory
+        # 注释掉MLflow中的模型保存 - 避免每个epoch都上传大模型文件
         if self.logger.enabled:
             self.logger.log_artifact(best_model_dir, "best_model")
 
@@ -1012,10 +1017,10 @@ class GRPOTrainer:
 
     def _log_final_artifacts(self) -> None:
         """Log final artifacts to MLflow"""
-        # Log final model directory
-        final_model_dir = os.path.join(self.output_dir, "final_model")
-        if self.logger.enabled and os.path.exists(final_model_dir):
-            self.logger.log_artifact(final_model_dir, "final_model")
+        # 注释掉最终模型保存到MLflow - 避免上传大模型文件
+        # final_model_dir = os.path.join(self.output_dir, "final_model")
+        # if self.logger.enabled and os.path.exists(final_model_dir):
+        #     self.logger.log_artifact(final_model_dir, "final_model")
 
         # Log training history
         history_path = os.path.join(self.output_dir, "training_history.json")
@@ -1032,12 +1037,12 @@ class GRPOTrainer:
         if self.logger.enabled and os.path.exists(reward_history_path):
             self.logger.log_artifact(reward_history_path, "reward_history.json")
 
-        # Optionally log model artifact (MLflow only)
-        self.logger.log_model(
-            self.policy_model.model,
-            "model",
-            registered_model_name=f"grpo-{self.policy_model.name}",
-        )
+        # 注释掉模型保存到MLflow - 不保存模型
+        # self.logger.log_model(
+        #     self.policy_model.model,
+        #     "model",
+        #     registered_model_name=f"grpo-{self.policy_model.name}",
+        # )
 
     def get_rollout_history(self) -> List[Dict[str, Any]]:
         """Get rollout history"""

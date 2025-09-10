@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from typing import List, Optional
+import datetime
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -75,6 +76,9 @@ def parse_args():
     parser.add_argument(
         "--clip_coef", type=float, default=0.2, help="PPO clipping coefficient"
     )
+    parser.add_argument(
+        "--do_evaluation", action="store_true", help="Whether to do evaluation"
+    )
 
     # Rollout arguments
     parser.add_argument(
@@ -96,6 +100,9 @@ def parse_args():
     parser.add_argument("--beam_width", type=int, default=3, help="Beam search width")
     parser.add_argument(
         "--max_depth", type=int, default=6, help="Maximum dialogue depth"
+    )
+    parser.add_argument(
+        "--return_logprobs", action="store_true", help="Whether to return return_logprobs in rollout"
     )
 
     # DeepSpeed arguments
@@ -129,6 +136,14 @@ def parse_args():
         action="store_true",
         help="Whether to offload parameters to CPU",
     )
+    parser.add_argument(
+        "--gradient_accumulation_steps", type=int, default=1, help="Gradient accumulation steps"
+    )
+    parser.add_argument(
+        "--use_flash_attention_2",
+        action="store_true",
+        help="Whether to use FlashAttention2 for attention implementation",
+    )
 
     # Output arguments
     parser.add_argument(
@@ -140,6 +155,29 @@ def parse_args():
     )
     parser.add_argument(
         "--eval_steps", type=int, default=500, help="Evaluation interval"
+    )
+    parser.add_argument(
+        "--log_type", type=str, default="mlflow", help="Log type", choices=["mlflow", "tensorboard"]
+    )
+    parser.add_argument(
+        "--log_dir", type=str, default="./logs", help="Log directory"
+    )
+
+    # MLflow / TensorBoard specific arguments
+    parser.add_argument(
+        "--experiment_name", type=str, default="grpo-training", help="MLflow experiment name"
+    )
+    parser.add_argument(
+        "--run_name", type=str, default=None, help="MLflow run name (optional)"
+    )
+    parser.add_argument(
+        "--log_rollout_history", action="store_true", help="Whether to log rollout conversation history"
+    )
+    parser.add_argument(
+        "--log_reward_details", action="store_true", help="Whether to log detailed reward information"
+    )
+    parser.add_argument(
+        "--tensorboard_log_dir", type=str, default=None, help="TensorBoard log directory (if using TensorBoard)"
     )
 
     # Reward function
@@ -180,8 +218,21 @@ def parse_args():
     parser.add_argument(
         "--device", type=str, default="auto", help="Device (auto, cuda, cpu)"
     )
+    parser.add_argument(
+        "--local_rank",
+        type=int,
+        default=int(os.environ.get("LOCAL_RANK", -1)),
+        help="[auto] set by DeepSpeed/torchrun"
+    )
+    args = parser.parse_args()
+    # 设置当前进程绑定的 GPU
+    if args.device == "cuda" and args.local_rank != -1:
+        torch.cuda.set_device(args.local_rank)
 
-    return parser.parse_args()
+    # 初始化分布式（避免重复 init）
+    if torch.distributed.is_available() and not torch.distributed.is_initialized():
+        torch.distributed.init_process_group(backend="nccl")
+    return args
 
 def _import_callable(path: Optional[str]):
     if not path:
@@ -215,6 +266,7 @@ def load_policy_model(
     device: torch.device,
     use_fp16: bool = False,
     use_bf16: bool = False,
+    use_flash_attention_2: bool = False,
 ) -> tuple:
     """Load policy model"""
     print(f"Loading policy model: {model_name}")
@@ -229,9 +281,16 @@ def load_policy_model(
     # Load model
     model_kwargs = {
         "trust_remote_code": True,
-        "device_map": "auto" if device.type == "cuda" else None,
+        "torch_dtype": torch.bfloat16 if use_bf16 else torch.float16 if use_fp16 else torch.float32,
+        "use_cache":False
     }
+    
+    # Add FlashAttention2 if requested
+    if use_flash_attention_2:
+        model_kwargs["attn_implementation"] = "flash_attention_2"
+    
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
+
 
     # Create OnlineModel
     online_model = OnlineModel(
@@ -389,6 +448,12 @@ def main():
     device = setup_device(args.device)
     print(f"Using device: {device}")
 
+    # output_dir task id version augmentations by datatime
+    output_dir = args.output_dir
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_dir = os.path.join(output_dir, f"v_{timestamp}")
+    args.output_dir = output_dir
+
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -398,15 +463,23 @@ def main():
 
     # Load policy model
     policy_model, tokenizer = load_policy_model(
-        args.policy_model_name, device, args.fp16, args.bf16
-    )
+                                args.policy_model_name, 
+                                device, 
+                                args.fp16, 
+                                args.bf16, 
+                                args.use_flash_attention_2
+                            )
 
     # Create reference model (if specified)
     reference_model = None
     if args.reference_model_name:
         print(f"Loading reference model: {args.reference_model_name}")
         reference_model, _ = load_policy_model(
-            args.reference_model_name, device, args.fp16, args.bf16
+            args.reference_model_name, 
+            device, 
+            args.fp16, 
+            args.bf16, 
+            args.use_flash_attention_2
         )
         reference_model.eval()  # Reference model always in evaluation mode
 
@@ -434,8 +507,8 @@ def main():
                 deepspeed_config = json.load(f)
         else:
             deepspeed_config = setup_deepspeed_config(
-                train_batch_size=args.batch_size,
-                train_micro_batch_size_per_gpu=1,
+                train_micro_batch_size_per_gpu=args.batch_size,
+                gradient_accumulation_steps=args.gradient_accumulation_steps,
                 learning_rate=args.learning_rate,
                 warmup_steps=args.warmup_steps,
                 fp16_enabled=args.fp16,
@@ -445,7 +518,8 @@ def main():
                 offload_param=args.offload_param,
                 save_config_path=os.path.join(args.output_dir, "deepspeed_config.json"),
             )
-
+    from pprint import pprint
+    pprint(deepspeed_config)
     # Import UDF and reward model functions if provided
     reward_udf = _import_callable(args.reward_udf)
     reward_model_fn = _import_callable(args.reward_model_fn)
@@ -491,6 +565,8 @@ def main():
         eval_root_nodes=eval_root_nodes,
         kl_coef=args.kl_coef,
         clip_coef=args.clip_coef,
+        do_evaluation=args.do_evaluation,
+        return_logprobs=args.return_logprobs,
     )
 
     # Save training results
