@@ -101,6 +101,11 @@ class OpenAIModel(ReadOnlyModel):
         kwargs["n"] = num_responses
         kwargs.pop("num_responses", None)
 
+        # logprobs
+        logprobs = kwargs.get("return_logprobs", False)
+        kwargs["logprobs"] = logprobs
+        kwargs.pop("return_logprobs", None)
+
         if self.async_mode:
             # Async mode needs to run in event loop
             try:
