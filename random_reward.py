@@ -9,6 +9,7 @@ import random
 import numpy as np
 from typing import Dict, Any, Optional, Union
 from rollouts.base import DialogueNode
+import numpy as np, math
 
 
 def random_reward_function(
@@ -132,6 +133,38 @@ def main():
         print(f"    Length: {result['metadata']['response_length']}")
         print(f"    Has common words: {result['metadata']['has_common_words']}")
 
+def response_length_center_reward_function(
+    node: DialogueNode,
+    context: Optional[str] = None,
+    **kwargs
+) -> float:
+    """
+    A reward function that gives higher scores to responses with length between 10 and 20.
+    the highest score is at 15
+    """
+    def y(x):
+        """
+        分段指数函数：峰值在 x=15，区间 [1,200] 左右均单调递减。
+        约束：y(15)=1，且 y(1)=y(200)=0.01
+        支持标量、列表、numpy 数组输入。
+        """
+        left_span, right_span = 15 - 1, 200 - 15
+        target = 0.01  # 两端的目标值
+        k_left  = -math.log(target) / left_span
+        k_right = -math.log(target) / right_span
+
+        xa = np.asarray(x, dtype=float)
+        y_left  = np.exp(-k_left  * (15 - xa))
+        y_right = np.exp(-k_right * (xa - 15))
+        yv = np.where(xa <= 15, y_left, y_right)
+        return yv.item() if yv.shape == () else yv
+
+    if not node or node.role != "assistant":
+        return 0.0
+
+    message = node.message.lower() if node.message else ""
+    length = len(message)
+    return y(length)
 
 
 def ending_phrase_reward_function(
@@ -159,7 +192,7 @@ def ending_phrase_reward_function(
         >>> print(f"Reward: {reward}")
         Reward: 0.8
     """
-    if not node or node.role != 'assistant':
+    if not node:
         return 0.0
     
     message = node.message.lower() if node.message else ""
@@ -168,14 +201,14 @@ def ending_phrase_reward_function(
     ending_phrases = [
         # 中文结束语
         "再见", "拜拜", "下次见", "回头见", "再会", "告辞", "先走了", "先这样",
-        "好的", "好的，再见", "好的，拜拜", "好的，下次见", "好的，先这样",
-        "谢谢", "谢谢，再见", "谢谢，拜拜", "谢谢，先这样",
+        "好的，再见", "好的，拜拜", "好的，下次见", "好的，先这样",
+        "谢谢，再见", "谢谢，拜拜", "谢谢，先这样",
         "不客气", "不客气，再见", "不客气，拜拜", "不客气，先这样",
-        "没问题", "没问题，再见", "没问题，拜拜", "没问题，先这样",
-        "好的，没问题", "好的，没问题，再见", "好的，没问题，拜拜", "好的，没问题，先这样",
+        "没问题，再见", "没问题，拜拜", "没问题，先这样",
+        "好的，没问题，再见", "好的，没问题，拜拜", "好的，没问题，先这样",
         "那就这样", "那就这样吧", "那就这样，再见", "那就这样，先这样",
         "好的，那就这样", "好的，那就这样吧", "好的，那就这样，再见", "好的，那就这样，先这样",
-        "祝你好运", "祝您愉快", "祝您顺利",
+        "祝你好运", "祝您愉快", "祝您顺利", "先挂了",
         "保重", "注意身体", "照顾好自己",
         "期待下次", "期待下次见面", "期待下次交流",
         "很高兴和您聊天", "很高兴和您交流", "很高兴认识您",
@@ -378,6 +411,7 @@ def ending_phrase_reward_function_with_metadata(
             "final_reward": final_reward
         }
     }
+
 
 
 if __name__ == "__main__":

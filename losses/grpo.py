@@ -61,6 +61,7 @@ class GrpoLoss(BaseLoss):
         rewards: torch.Tensor,
         group_ids: torch.Tensor,
         *,
+        completion_masks: Optional[torch.Tensor] = None,
         ref_logprobs: Optional[torch.Tensor] = None,
         kl_values: Optional[torch.Tensor] = None,
         kl_coef: float = 0.0,
@@ -118,7 +119,7 @@ class GrpoLoss(BaseLoss):
         advantages = self._group_standardized_advantage(
             rewards.detach(), group_ids, eps=eps
         )  # [N]
-
+        
         # PPO-style clipped surrogate at token level
         ratios = torch.exp(logprobs - old_logprobs)  # [N, T]
         adv_expanded = advantages.view(N, 1)
@@ -127,21 +128,29 @@ class GrpoLoss(BaseLoss):
         surr_token = torch.minimum(unclipped, clipped)
 
         # Simple mean over response tokens -> sequence-level surrogate
-        surr_seq = surr_token.mean(dim=1)  # [N] - all tokens are response tokens
+        if completion_masks is not None:
+            # Use masked mean to only consider valid tokens
+            surr_token_masked = surr_token * completion_masks.float()
+            valid_token_counts = completion_masks.float().sum(dim=1)
+            # Avoid division by zero
+            valid_token_counts = torch.clamp(valid_token_counts, min=1.0)
+            surr_seq = surr_token_masked.sum(dim=1) / valid_token_counts
+        else:
+            # Fallback to simple mean (assumes all tokens are valid)
+            surr_seq = surr_token.mean(dim=1)  # [N] - all tokens are response tokens
+
 
         # Group-mean scaling: mean of sequence-level surrogate per group, then mean across groups
         unique_groups = torch.unique(group_ids)
-        group_mean_sum = torch.zeros((), device=logprobs.device, dtype=logprobs.dtype)
-        for gid in unique_groups:
-            gmask = group_ids == gid
-            if not torch.any(gmask):
-                continue
-            group_mean_sum = group_mean_sum + surr_seq[gmask].mean()
+        # group_mean_sum = torch.zeros((), device=logprobs.device, dtype=logprobs.dtype)
+        # for gid in unique_groups:
+        #     gmask = group_ids == gid
+        #     if not torch.any(gmask):
+        #         continue
+        #     group_mean_sum = group_mean_sum + surr_seq[gmask].mean()
         num_groups = unique_groups.numel()
-        policy_loss = -group_mean_sum / max(num_groups, 1)
-        # QUOTE:
-        # policy loss is zero at the beginning of training
-        # https://github.com/huggingface/open-r1/issues/239#issuecomment-2645845233
+        # policy_loss = -group_mean_sum / max(num_groups, 1)
+        policy_loss = -surr_seq.mean()
 
         # KL regularization (optional). Prefer unbiased estimator with ref_logprobs when available.
         if kl_coef > 0.0 and ref_logprobs is not None:
@@ -151,14 +160,28 @@ class GrpoLoss(BaseLoss):
                 )
             delta = ref_logprobs - logprobs  # log π_ref − log π_θ
             kl_tokens = torch.exp(delta) - delta - 1.0
-            kl_masked_mean = kl_tokens.mean()  # Average over all tokens
+            
+            if completion_masks is not None:
+                # Use masked mean for KL loss
+                kl_masked = kl_tokens * completion_masks.float()
+                valid_token_counts = completion_masks.float().sum()
+                valid_token_counts = torch.clamp(valid_token_counts, min=1.0)
+                kl_masked_mean = kl_masked.sum() / valid_token_counts
+            else:
+                kl_masked_mean = kl_tokens.mean()  # Average over all tokens
             kl_loss = kl_coef * kl_masked_mean
         elif kl_coef > 0.0 and kl_values is not None:
             if kl_values.shape != logprobs.shape:
                 raise ValueError(
                     "kl_values must have the same shape as logprobs when provided"
                 )
-            kl_masked_mean = kl_values.mean()  # Average over all tokens
+            if completion_masks is not None:
+                kl_masked = kl_values * completion_masks.float()
+                valid_token_counts = completion_masks.float().sum()
+                valid_token_counts = torch.clamp(valid_token_counts, min=1.0)
+                kl_masked_mean = kl_masked.sum() / valid_token_counts
+            else:
+                kl_masked_mean = kl_values.mean()  # Average over all tokens
             kl_loss = kl_coef * kl_masked_mean
         else:
             kl_loss = torch.zeros((), device=logprobs.device, dtype=logprobs.dtype)

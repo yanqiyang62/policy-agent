@@ -496,32 +496,32 @@ class GRPOTrainer:
         # Log metrics
         self.logger.log_metrics(
             {
-                f"reward_mean_step_{step}": (
+                "reward_mean": (
                     float(np.mean(reward_details["rewards"]))
                     if reward_details["rewards"]
                     else 0.0
                 ),
-                f"reward_std_step_{step}": (
+                "reward_std": (
                     float(np.std(reward_details["rewards"]))
                     if reward_details["rewards"]
                     else 0.0
                 ),
-                f"reward_min_step_{step}": (
+                "reward_min": (
                     float(np.min(reward_details["rewards"]))
                     if reward_details["rewards"]
                     else 0.0
                 ),
-                f"reward_max_step_{step}": (
+                "reward_max": (
                     float(np.max(reward_details["rewards"]))
                     if reward_details["rewards"]
                     else 0.0
                 ),
-                f"conv_length_mean_step_{step}": (
+                "conv_length_mean": (
                     float(np.mean(reward_details["conversation_lengths"]))
                     if reward_details["conversation_lengths"]
                     else 0.0
                 ),
-                f"response_length_mean_step_{step}": (
+                "response_length_mean": (
                     float(np.mean(reward_details["response_lengths"]))
                     if reward_details["response_lengths"]
                     else 0.0
@@ -602,7 +602,8 @@ class GRPOTrainer:
 
             # Evaluation
             eval_metrics = {}
-            if eval_root_nodes and (epoch + 1) % max(1, num_epochs // 3) == 0 and do_evaluation:
+            # if eval_root_nodes and (epoch + 1) % max(1, num_epochs // 3) == 0 and do_evaluation:
+            if eval_root_nodes and do_evaluation:
                 eval_metrics = self._evaluate(
                     eval_root_nodes=eval_root_nodes,
                     num_turns=num_turns,
@@ -641,7 +642,8 @@ class GRPOTrainer:
 
             # Periodic checkpoint saving
             if (epoch + 1) % max(1, num_epochs // 5) == 0:
-                self._save_checkpoint(f"epoch_{epoch + 1}")
+                #self._save_checkpoint(f"epoch_{epoch + 1}")
+                pass
 
         total_time = time.time() - start_time
         print(f"\nTraining completed! Total time: {total_time:.2f} seconds")
@@ -730,7 +732,8 @@ class GRPOTrainer:
             # Calculate rewards
             rewards = [item["reward"] for item in batch_data]
             epoch_rewards.extend(rewards)
-
+            print(f"mean reward: {np.mean(rewards)}")
+            # continue
             # Prepare training batch
             training_batch = self.data_collator(batch_data)
 
@@ -742,20 +745,29 @@ class GRPOTrainer:
                     )
 
 
-            # Get old policy logprobs from rollout time (step 7 in algorithm)
-            # old_logprobs = training_batch.get("old_logprobs")
-
             # Compute old logprobs for each response
             old_logprobs_list = []
+            completion_masks_list = []
             from torch.nn.utils.rnn import pad_sequence
             with torch.no_grad():
                 for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
-                    old_logprobs_list.append(
-                        self.policy_model.compute_response_logprobs(prompt, response, self.max_length)
-                    )
+                    # Compute response logprobs
+                    response_logprobs = self.policy_model.compute_response_logprobs(prompt, response, self.max_length)
+                    old_logprobs_list.append(response_logprobs)
+                    
+                    # Create completion mask for this response (1 for valid tokens, 0 for padding)
+                    response_length = response_logprobs.shape[0]
+                    completion_mask = torch.ones(response_length, dtype=torch.bool, device=response_logprobs.device)
+                    completion_masks_list.append(completion_mask)
+                
                 # Pad old logprobs to the same length
                 old_logprobs = pad_sequence(
                     old_logprobs_list, batch_first=True, padding_value=0.0
+                )
+                
+                # Pad completion masks to the same length
+                completion_masks = pad_sequence(
+                    completion_masks_list, batch_first=True, padding_value=False
                 )
 
             # Calculate reference logprobs (if reference model provided)
@@ -794,6 +806,7 @@ class GRPOTrainer:
                     rewards=training_batch["rewards"],
                     group_ids=training_batch["group_ids"],
                     ref_logprobs=ref_logprobs,
+                    completion_masks=completion_masks,
                     kl_coef=kl_coef,
                     clip_coef=clip_coef,
                 )

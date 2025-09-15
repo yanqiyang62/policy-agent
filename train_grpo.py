@@ -396,7 +396,7 @@ def create_rollout(
             actor_model=actor_model,
             termination_conditions=termination_conditions,
             beam_width=beam_width,
-            generation_config={"temperature": 0.6, "top_p": 0.5},
+            generation_config={"temperature": 0.8, "top_p": 0.99},
             rollout_sampling=rollout_sampling,
         )
     else:
@@ -496,7 +496,12 @@ def main():
 
     # Create Rollout
     rollout = create_rollout(
-        args.rollout_type, policy_model, actor_model, args.beam_width, args.max_depth, args.rollout_sampling
+        args.rollout_type,
+        policy_model,
+        actor_model,
+        args.beam_width,
+        args.max_depth,
+        args.rollout_sampling
     )
 
     # DeepSpeed configuration
