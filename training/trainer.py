@@ -257,6 +257,8 @@ class GRPOTrainer:
         log_reward_details: bool = True,
         logger_type: Optional[str] = "mlflow",
         tensorboard_log_dir: Optional[str] = None,
+        rank: int = 0,  # Add rank parameter
+        world_size: int = 1,  # Add world_size parameter
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -281,6 +283,8 @@ class GRPOTrainer:
             run_name: Run name (for MLflow backend)
             log_rollout_history: Whether to log rollout conversation history
             log_reward_details: Whether to log detailed reward information
+            rank: Process rank for distributed training
+            world_size: Total number of processes for distributed training
             **kwargs: Other parameters
         """
         self.policy_model = policy_model
@@ -299,9 +303,12 @@ class GRPOTrainer:
         self.log_rollout_history = log_rollout_history
         self.log_reward_details = log_reward_details
         self.grpo_iterations_per_step = grpo_iterations_per_step
+        self.rank = rank
+        self.world_size = world_size
 
-        # Create output directory
-        os.makedirs(output_dir, exist_ok=True)
+        # Create output directory (only on rank 0)
+        if self.rank == 0:
+            os.makedirs(output_dir, exist_ok=True)
 
         # Initialize loss function
         self.grpo_loss = GrpoLoss()
@@ -335,26 +342,11 @@ class GRPOTrainer:
         ):
             policy_model.model.gradient_checkpointing_enable()
 
-        # Initialize logger
-        self.logger_type = (logger_type or "none").lower()
-        if self.logger_type == "mlflow":
-            extra = {
-                "model_name": self.policy_model.name,
-                "max_length": self.max_length,
-                "logging_steps": self.logging_steps,
-                "save_steps": self.save_steps,
-                "eval_steps": self.eval_steps,
-                "log_rollout_history": self.log_rollout_history,
-                "log_reward_details": self.log_reward_details,
-                **kwargs,
-            }
-            self.logger = MLflowLogger(experiment_name, run_name, extra)
-        elif self.logger_type == "tensorboard":
-            tb_dir = tensorboard_log_dir or os.path.join(self.output_dir, "tb_logs")
-            self.logger = TensorBoardLogger(tb_dir)
-            # Log initial parameters
-            self.logger.log_params(
-                {
+        # Initialize logger (only on rank 0)
+        if self.rank == 0:
+            self.logger_type = (logger_type or "none").lower()
+            if self.logger_type == "mlflow":
+                extra = {
                     "model_name": self.policy_model.name,
                     "max_length": self.max_length,
                     "logging_steps": self.logging_steps,
@@ -364,8 +356,28 @@ class GRPOTrainer:
                     "log_reward_details": self.log_reward_details,
                     **kwargs,
                 }
-            )
+                self.logger = MLflowLogger(experiment_name, run_name, extra)
+            elif self.logger_type == "tensorboard":
+                tb_dir = tensorboard_log_dir or os.path.join(self.output_dir, "tb_logs")
+                self.logger = TensorBoardLogger(tb_dir)
+                # Log initial parameters
+                self.logger.log_params(
+                    {
+                        "model_name": self.policy_model.name,
+                        "max_length": self.max_length,
+                        "logging_steps": self.logging_steps,
+                        "save_steps": self.save_steps,
+                        "eval_steps": self.eval_steps,
+                        "log_rollout_history": self.log_rollout_history,
+                        "log_reward_details": self.log_reward_details,
+                        **kwargs,
+                    }
+                )
+            else:
+                self.logger = BaseLogger()
+                self.logger.enabled = False
         else:
+            # For non-rank-0 processes, use a dummy logger
             self.logger = BaseLogger()
             self.logger.enabled = False
 
@@ -409,13 +421,15 @@ class GRPOTrainer:
             self.deepspeed_engine = engine
             self.optimizer = optimizer
 
-            print(
-                f"DeepSpeed initialized with ZeRO stage {self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)}"
-            )
+            if self.rank == 0:
+                print(
+                    f"DeepSpeed initialized with ZeRO stage {self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)}"
+                )
 
         except Exception as e:
-            print(f"Failed to initialize DeepSpeed: {e}")
-            print("Falling back to standard training...")
+            if self.rank == 0:
+                print(f"Failed to initialize DeepSpeed: {e}")
+                print("Falling back to standard training...")
             self.deepspeed_config = None
 
     def _log_rollout_conversation(
@@ -426,7 +440,7 @@ class GRPOTrainer:
         step: int,
     ) -> None:
         """Log rollout conversation history to MLflow"""
-        if not self.log_rollout_history or not self.logger.enabled:
+        if not self.log_rollout_history or not self.logger.enabled or self.rank != 0:
             return
 
         rollout_data = {
@@ -466,7 +480,7 @@ class GRPOTrainer:
 
     def _log_reward_details(self, batch_data: List[Dict[str, Any]], step: int) -> None:
         """Log detailed reward information"""
-        if not self.log_reward_details or not self.logger.enabled:
+        if not self.log_reward_details or not self.logger.enabled or self.rank != 0:
             return
 
         reward_details = {
@@ -559,19 +573,20 @@ class GRPOTrainer:
         Returns:
             Training history
         """
-        print(f"Starting GRPO training with logging:")
-        print(f"  - Training samples: {len(train_root_nodes)}")
-        print(f"  - Epochs: {num_epochs}")
-        print(f"  - Dialogue turns: {num_turns}")
-        print(f"  - Responses per turn: {responses_per_turn}")
-        print(f"  - Batch size: {batch_size}")
-        print(f"  - KL coefficient: {kl_coef}")
-        print(f"  - Clipping coefficient: {clip_coef}")
+        if self.rank == 0:
+            print(f"Starting GRPO training with logging:")
+            print(f"  - Training samples: {len(train_root_nodes)}")
+            print(f"  - Epochs: {num_epochs}")
+            print(f"  - Dialogue turns: {num_turns}")
+            print(f"  - Responses per turn: {responses_per_turn}")
+            print(f"  - Batch size: {batch_size}")
+            print(f"  - KL coefficient: {kl_coef}")
+            print(f"  - Clipping coefficient: {clip_coef}")
 
         start_time = time.time()
 
-        # Log training configuration
-        if self.logger.enabled:
+        # Log training configuration (only on rank 0)
+        if self.logger.enabled and self.rank == 0:
             self.logger.log_params(
                 {
                     "num_epochs": num_epochs,
@@ -587,7 +602,8 @@ class GRPOTrainer:
 
         for epoch in range(num_epochs):
             self.epoch = epoch
-            print(f"\n=== Epoch {epoch + 1}/{num_epochs} ===")
+            if self.rank == 0:
+                print(f"\n=== Epoch {epoch + 1}/{num_epochs} ===")
 
             # Train one epoch
             train_metrics = self._train_epoch(
@@ -600,10 +616,9 @@ class GRPOTrainer:
                 **kwargs,
             )
 
-            # Evaluation
+            # Evaluation (only on rank 0)
             eval_metrics = {}
-            # if eval_root_nodes and (epoch + 1) % max(1, num_epochs // 3) == 0 and do_evaluation:
-            if eval_root_nodes and do_evaluation:
+            if eval_root_nodes and do_evaluation and self.rank == 0:
                 eval_metrics = self._evaluate(
                     eval_root_nodes=eval_root_nodes,
                     num_turns=num_turns,
@@ -620,44 +635,47 @@ class GRPOTrainer:
             }
             self.training_history.append(epoch_history)
 
-            # Log to MLflow
-            if self.logger.enabled:
+            # Log to MLflow (only on rank 0)
+            if self.logger.enabled and self.rank == 0:
                 self.logger.log_metrics(train_metrics, step=self.global_step)
                 if eval_metrics:
                     self.logger.log_metrics(eval_metrics, step=self.global_step)
 
-            # Save best model
-            current_reward = eval_metrics.get(
-                "eval_avg_reward", train_metrics.get("avg_reward", 0)
-            )
-            if current_reward > self.best_reward:
-                self.best_reward = current_reward
-                self._save_best_model()
+            # Save best model (only on rank 0)
+            if self.rank == 0:
+                current_reward = eval_metrics.get(
+                    "eval_avg_reward", train_metrics.get("avg_reward", 0)
+                )
+                if current_reward > self.best_reward:
+                    self.best_reward = current_reward
+                    self._save_best_model()
 
-                # Log best reward
-                if self.logger.enabled:
-                    self.logger.log_metrics(
-                        {"best_reward": float(self.best_reward)}, step=self.global_step
-                    )
+                    # Log best reward
+                    if self.logger.enabled:
+                        self.logger.log_metrics(
+                            {"best_reward": float(self.best_reward)}, step=self.global_step
+                        )
 
-            # Periodic checkpoint saving
-            if (epoch + 1) % max(1, num_epochs // 5) == 0:
+            # Periodic checkpoint saving (only on rank 0)
+            if (epoch + 1) % max(1, num_epochs // 5) == 0 and self.rank == 0:
                 #self._save_checkpoint(f"epoch_{epoch + 1}")
                 pass
 
         total_time = time.time() - start_time
-        print(f"\nTraining completed! Total time: {total_time:.2f} seconds")
+        if self.rank == 0:
+            print(f"\nTraining completed! Total time: {total_time:.2f} seconds")
 
-        # Save final model and artifacts
-        self._save_final_model()
+        # Save final model and artifacts (only on rank 0)
+        if self.rank == 0:
+            self._save_final_model()
 
-        # Log final artifacts
-        if self.logger.enabled:
-            self._log_final_artifacts()
+            # Log final artifacts
+            if self.logger.enabled:
+                self._log_final_artifacts()
 
-        # End logging run
-        if self.logger.enabled:
-            self.logger.end_run()
+            # End logging run
+            if self.logger.enabled:
+                self.logger.end_run()
 
         return {
             "training_history": self.training_history,
@@ -689,7 +707,10 @@ class GRPOTrainer:
         # Process training data in batches
         num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
 
-        progress_bar = tqdm(range(num_batches), desc=f"Training Epoch {self.epoch + 1}")
+        if self.rank == 0:
+            progress_bar = tqdm(range(num_batches), desc=f"Training Epoch {self.epoch + 1}")
+        else:
+            progress_bar = range(num_batches)
 
         for batch_idx in progress_bar:
             start_idx = batch_idx * batch_size
@@ -709,8 +730,8 @@ class GRPOTrainer:
             if not batch_data:
                 continue
 
-            # Log rollout history
-            if batch_idx == 0:  # Log first batch of each epoch
+            # Log rollout history (only on rank 0)
+            if batch_idx == 0 and self.rank == 0:  # Log first batch of each epoch
                 for i, root_node in enumerate(batch_root_nodes):
                     if i < len(batch_data):
                         # Extract conversation history from batch data
@@ -726,13 +747,15 @@ class GRPOTrainer:
                                 root_node, conv_histories, rewards, self.global_step
                             )
 
-            # Log reward details
-            self._log_reward_details(batch_data, self.global_step)
+            # Log reward details (only on rank 0)
+            if self.rank == 0:
+                self._log_reward_details(batch_data, self.global_step)
 
             # Calculate rewards
             rewards = [item["reward"] for item in batch_data]
             epoch_rewards.extend(rewards)
-            print(f"mean reward: {np.mean(rewards)}")
+            if self.rank == 0:
+                print(f"mean reward: {np.mean(rewards)}")
             # continue
             # Prepare training batch
             training_batch = self.data_collator(batch_data)
@@ -827,17 +850,18 @@ class GRPOTrainer:
 
             self.global_step += 1
 
-            # Update progress bar
-            progress_bar.set_postfix(
-                {
-                    "loss": f"{loss.item():.4f}",
-                    "reward": f"{np.mean(rewards):.3f}",
-                    "kl": f"{loss_outputs['kl_loss'].item():.4f}",
-                }
-            )
+            # Update progress bar (only on rank 0)
+            if self.rank == 0 and hasattr(progress_bar, 'set_postfix'):
+                progress_bar.set_postfix(
+                    {
+                        "loss": f"{loss.item():.4f}",
+                        "reward": f"{np.mean(rewards):.3f}",
+                        "kl": f"{loss_outputs['kl_loss'].item():.4f}",
+                    }
+                )
 
-            # Log training step
-            if self.global_step % self.logging_steps == 0:
+            # Log training step (only on rank 0)
+            if self.global_step % self.logging_steps == 0 and self.rank == 0:
                 self._log_training_step(loss_outputs, rewards)
 
             # 显式释放GPU内存 - 在每个batch结束后清理
@@ -850,9 +874,6 @@ class GRPOTrainer:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-
-
-
 
         return {
             "avg_loss": np.mean(epoch_losses),
@@ -871,14 +892,15 @@ class GRPOTrainer:
     ) -> Dict[str, Any]:
         """Evaluate model with logging"""
 
-        print("Starting evaluation...")
+        if self.rank == 0:
+            print("Starting evaluation...")
         self.policy_model.eval()
 
         eval_rewards = []
         eval_conversations = []
 
         with torch.no_grad():
-            for root_node in tqdm(eval_root_nodes, desc="Evaluation"):
+            for root_node in tqdm(eval_root_nodes, desc="Evaluation", disable=self.rank != 0):
                 # Execute rollout
                 updated_root, conversation_histories = self.rollout.rollout(
                     root_node=root_node,
@@ -897,7 +919,7 @@ class GRPOTrainer:
                     eval_rewards.append(reward)
 
                 # Save some conversation samples for inspection
-                if len(eval_conversations) < 5:
+                if len(eval_conversations) < 5 and self.rank == 0:
                     eval_conversations.extend(conversation_histories[:2])
 
         eval_metrics = {
@@ -908,13 +930,14 @@ class GRPOTrainer:
             "eval_num_samples": len(eval_rewards),
         }
 
-        print(
-            f"Evaluation completed - Average reward: {eval_metrics['eval_avg_reward']:.4f}"
-        )
+        if self.rank == 0:
+            print(
+                f"Evaluation completed - Average reward: {eval_metrics['eval_avg_reward']:.4f}"
+            )
 
-        # Log some conversation samples
-        if eval_conversations:
-            self._log_conversation_samples(eval_conversations[:3])
+            # Log some conversation samples
+            if eval_conversations:
+                self._log_conversation_samples(eval_conversations[:3])
 
         return eval_metrics
 
@@ -936,10 +959,11 @@ class GRPOTrainer:
         if self.logger.enabled:
             self.logger.log_metrics(log_data, step=self.global_step)
 
-        print(
-            f"Step {self.global_step}: Loss={log_data['loss']:.4f}, "
-            f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}"
-        )
+        if self.rank == 0:
+            print(
+                f"Step {self.global_step}: Loss={log_data['loss']:.4f}, "
+                f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}"
+            )
 
     def _log_conversation_samples(
         self, conversations: List[List[Dict[str, str]]]
@@ -991,7 +1015,8 @@ class GRPOTrainer:
         # if self.logger.enabled:
             # self.logger.log_artifact(checkpoint_dir, f"checkpoints/{tag}")
 
-        print(f"Checkpoint saved: {tag}")
+        if self.rank == 0:
+            print(f"Checkpoint saved: {tag}")
 
     def _save_best_model(self) -> None:
         """Save best model with logging"""
@@ -1002,7 +1027,8 @@ class GRPOTrainer:
         if self.logger.enabled:
             self.logger.log_artifact(best_model_dir, "best_model")
 
-        print(f"Best model saved (reward: {self.best_reward:.4f})")
+        if self.rank == 0:
+            print(f"Best model saved (reward: {self.best_reward:.4f})")
 
     def _save_final_model(self) -> None:
         """Save final model and artifacts"""
@@ -1026,7 +1052,8 @@ class GRPOTrainer:
             with open(reward_history_path, "w", encoding="utf-8") as f:
                 json.dump(self.reward_history, f, indent=2, ensure_ascii=False)
 
-        print(f"Final model and training history saved to: {self.output_dir}")
+        if self.rank == 0:
+            print(f"Final model and training history saved to: {self.output_dir}")
 
     def _log_final_artifacts(self) -> None:
         """Log final artifacts to MLflow"""

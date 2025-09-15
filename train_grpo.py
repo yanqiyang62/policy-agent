@@ -224,6 +224,18 @@ def parse_args():
         default=int(os.environ.get("LOCAL_RANK", -1)),
         help="[auto] set by DeepSpeed/torchrun"
     )
+    parser.add_argument(
+        "--rank", 
+        type=int, 
+        default=0, 
+        help="Process rank for distributed training"
+    )
+    parser.add_argument(
+        "--world_size", 
+        type=int, 
+        default=1, 
+        help="Total number of processes for distributed training"
+    )
     args = parser.parse_args()
     # 设置当前进程绑定的 GPU
     if args.device == "cuda" and args.local_rank != -1:
@@ -440,6 +452,22 @@ def create_training_data(args) -> List[DialogueNode]:
     return root_nodes
 
 
+def split_data_for_distributed(data: List, world_size: int, rank: int) -> List:
+    """Split data across distributed processes"""
+    if world_size == 1:
+        return data
+    
+    # Calculate chunk size
+    chunk_size = len(data) // world_size
+    remainder = len(data) % world_size
+    
+    # Calculate start and end indices for this rank
+    start_idx = rank * chunk_size + min(rank, remainder)
+    end_idx = start_idx + chunk_size + (1 if rank < remainder else 0)
+    
+    return data[start_idx:end_idx]
+
+
 def main():
     """Main function"""
     args = parse_args()
@@ -448,18 +476,29 @@ def main():
     device = setup_device(args.device)
     print(f"Using device: {device}")
 
+    # Get distributed info
+    world_size = 1
+    rank = 0
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+    
+    print(f"Distributed training: world_size={world_size}, rank={rank}")
+
     # output_dir task id version augmentations by datatime
     output_dir = args.output_dir
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = os.path.join(output_dir, f"v_{timestamp}")
     args.output_dir = output_dir
 
-    # Create output directory
-    os.makedirs(args.output_dir, exist_ok=True)
+    # Create output directory (only on rank 0)
+    if rank == 0:
+        os.makedirs(args.output_dir, exist_ok=True)
 
-    # Save arguments
-    with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
-        json.dump(vars(args), f, indent=2)
+    # Save arguments (only on rank 0)
+    if rank == 0:
+        with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
+            json.dump(vars(args), f, indent=2)
 
     # Load policy model
     policy_model, tokenizer = load_policy_model(
@@ -545,19 +584,38 @@ def main():
         max_length=args.max_length,
         gradient_checkpointing=args.gradient_checkpointing,
         use_wandb=args.use_wandb,
+        rank=rank,  # 添加这行
+        world_size=world_size,  # 添加这行
     )
 
     # Create training data
-    print("Creating training data...")
+    if rank == 0:
+        print("Creating training data...")
     train_root_nodes = create_training_data(args)
 
-    # Split part as evaluation data
-    split_idx = int(len(train_root_nodes) * 0.8)
-    eval_root_nodes = train_root_nodes[split_idx:]
-    train_root_nodes = train_root_nodes[:split_idx]
+    # Split data for distributed training
+    train_root_nodes = split_data_for_distributed(train_root_nodes, world_size, rank)
 
-    print(f"Training samples: {len(train_root_nodes)}")
-    print(f"Evaluation samples: {len(eval_root_nodes)}")
+    # 根据 do_evaluation 参数决定是否分割验证数据
+    if args.do_evaluation:
+        if rank == 0:
+            # 只在 rank 0 进程进行训练/验证数据分割
+            split_idx = int(len(train_root_nodes) * 0.8)
+            eval_root_nodes = train_root_nodes[split_idx:]
+            train_root_nodes = train_root_nodes[:split_idx]
+        else:
+            # 其他进程使用少量数据作为验证集
+            eval_root_nodes = train_root_nodes[:min(2, len(train_root_nodes))] if len(train_root_nodes) > 0 else []
+    else:
+        # 如果不需要评估，所有进程都使用全部数据作为训练数据
+        eval_root_nodes = []
+
+    if rank == 0:
+        print(f"Training samples: {len(train_root_nodes)}")
+        if args.do_evaluation:
+            print(f"Evaluation samples: {len(eval_root_nodes)}")
+        else:
+            print("Evaluation disabled (do_evaluation=False)")
 
     # Start training
     print("\nStarting GRPO training...")
@@ -574,22 +632,23 @@ def main():
         return_logprobs=args.return_logprobs,
     )
 
-    # Save training results
-    results_path = os.path.join(args.output_dir, "training_results.json")
-    with open(results_path, "w") as f:
-        # Convert tensors to serializable format
-        serializable_results = {}
-        for k, v in training_results.items():
-            if isinstance(v, torch.Tensor):
-                serializable_results[k] = v.item()
-            else:
-                serializable_results[k] = v
-        json.dump(serializable_results, f, indent=2)
+    # Save training results (only on rank 0)
+    if rank == 0:
+        results_path = os.path.join(args.output_dir, "training_results.json")
+        with open(results_path, "w") as f:
+            # Convert tensors to serializable format
+            serializable_results = {}
+            for k, v in training_results.items():
+                if isinstance(v, torch.Tensor):
+                    serializable_results[k] = v.item()
+                else:
+                    serializable_results[k] = v
+            json.dump(serializable_results, f, indent=2)
 
-    print(f"\nTraining completed!")
-    print(f"Best reward: {training_results['best_reward']:.4f}")
-    print(f"Total training time: {training_results['total_time']:.2f} seconds")
-    print(f"Results saved to: {args.output_dir}")
+        print(f"\nTraining completed!")
+        print(f"Best reward: {training_results['best_reward']:.4f}")
+        print(f"Total training time: {training_results['total_time']:.2f} seconds")
+        print(f"Results saved to: {args.output_dir}")
 
 
 if __name__ == "__main__":
