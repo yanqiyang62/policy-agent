@@ -9,6 +9,7 @@ from torch.nn.utils.rnn import pad_sequence
 from safetensors.torch import save_file
 
 from transformers import PreTrainedModel, PreTrainedTokenizer
+from trl.trainer.utils import selective_log_softmax
 
 from .base import TrainableModel
 
@@ -48,13 +49,13 @@ class OnlineModel(TrainableModel):
         self.deepspeed_engine = None
         self.is_deepspeed_enabled = False
 
-        # Set default generation config
+        # Set default generation config TODO generation_config 冗余
         self.generation_config.update(
             {
                 "max_new_tokens": max_new_tokens,
                 "do_sample": True,
-                "temperature": 1.0,
-                "top_p": 1.0,
+                "temperature": 1.0, #TODO 传入temperature
+                "top_p": 1.0,#TODO 传入top_p
                 "pad_token_id": self.pad_token_id,
             }
         )
@@ -107,7 +108,7 @@ class OnlineModel(TrainableModel):
         num_responses = kwargs.get("num_responses", 1)
         kwargs.pop("num_responses", None)
 
-        # Generation config
+        # Generation config TODO 修改成self.generation_config
         gen_config = {
             "max_new_tokens": min(self.max_new_tokens, max_length),
             "temperature": temperature,
@@ -176,17 +177,19 @@ class OnlineModel(TrainableModel):
     def get_logprobs(
         self,
         input_ids: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        labels: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        attention_mask: Optional[torch.Tensor],
+        labels: Optional[torch.Tensor],
+        return_completion_masks: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Get label token logprobs for training
         Args:
             input_ids: Input token ids
             attention_mask: Attention mask
             labels: Labels (target sequence for loss calculation)
+            return_completion_masks: Whether to return completion masks
 
         Returns:
-            logprobs tensor
+            logprobs tensor, or (logprobs, completion_masks) if return_completion_masks=True
         """
         # Forward pass to get logits
         outputs = self.forward(
@@ -196,41 +199,47 @@ class OnlineModel(TrainableModel):
         # Calculate logprobs
         logits = outputs.logits
 
-        if labels is not None:
-            # If labels provided, calculate logprobs for corresponding positions
-            # shift_logits = logits[..., :-1, :].contiguous()
-            # shift_labels = labels[..., 1:].contiguous()
-            shift_logits = logits[..., :-1, :]
-            shift_labels = labels[..., 1:]
 
-            valid = (shift_labels != -100) & (
-                shift_labels != self.tokenizer.pad_token_id
+        shift_logits = logits[..., :-1, :]
+        shift_labels = labels[..., 1:]
+
+        valid = (shift_labels != -100) & (
+            shift_labels != self.tokenizer.pad_token_id
+        )
+        safe_labels = shift_labels.masked_fill(~valid, 0).long()
+
+        # 循环计算每个样本的logprobs, 降低峰值显存占用
+        token_logprobs = selective_log_softmax(shift_logits, safe_labels)
+        token_logprobs = token_logprobs * valid.to(token_logprobs.dtype)
+        
+        # 逐样本提取 response 段（不等长）
+        token_logprobs_response_only_list = [
+            token_logprobs[i, valid[i]] for i in range(token_logprobs.size(0))
+        ]  # list of [L_i]
+
+        # pad 到同长度
+        token_logprobs_response_padding = pad_sequence(
+            token_logprobs_response_only_list, batch_first=True, padding_value=0.0
+        )  # [B, L_max]
+
+        token_logprobs = token_logprobs_response_padding
+        
+        if return_completion_masks:
+            # 创建对应的 completion_masks
+            completion_masks_list = []
+            for i in range(valid.size(0)):
+                response_mask = valid[i, valid[i]]  # Extract valid positions
+                completion_masks_list.append(response_mask)
+            
+            completion_masks = pad_sequence(
+                completion_masks_list, batch_first=True, padding_value=False
             )
-            safe_labels = shift_labels.masked_fill(~valid, 0).long()
+            return token_logprobs, completion_masks
 
-            logprobs = F.log_softmax(shift_logits, dim=-1)
-            token_logprobs = logprobs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
-            token_logprobs = token_logprobs * valid.to(token_logprobs.dtype)
-
-            # 逐样本提取 response 段（不等长）
-            token_logprobs_response_only_list = [
-                token_logprobs[i, valid[i]] for i in range(token_logprobs.size(0))
-            ]  # list of [L_i]
-
-            # pad 到同长度
-            token_logprobs_response_padding = pad_sequence(
-                token_logprobs_response_only_list, batch_first=True, padding_value=0.0
-            )  # [B, L_max]                               # [B, L_max] bool
-
-            token_logprobs = token_logprobs_response_padding
-        else:
-            # Otherwise return logprobs for all tokens
-            logprobs = F.log_softmax(logits, dim=-1)
-            token_logprobs = logprobs[..., :-1, :]  # Remove last position
 
         return token_logprobs
 
-    def compute_loss_inputs(
+    def compute_loss_inputs(# TODO 冗余函数
         self,
         conversation_histories: List[List[Dict[str, str]]],
         responses: List[str],

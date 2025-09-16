@@ -769,43 +769,26 @@ class GRPOTrainer:
 
 
             # Compute old logprobs for each response
-            old_logprobs_list = []
-            completion_masks_list = []
-            from torch.nn.utils.rnn import pad_sequence
+            old_logprobs = None
+            completion_masks = None
             with torch.no_grad():
-                for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
-                    # Compute response logprobs
-                    response_logprobs = self.policy_model.compute_response_logprobs(prompt, response, self.max_length)
-                    old_logprobs_list.append(response_logprobs)
-                    
-                    # Create completion mask for this response (1 for valid tokens, 0 for padding)
-                    response_length = response_logprobs.shape[0]
-                    completion_mask = torch.ones(response_length, dtype=torch.bool, device=response_logprobs.device)
-                    completion_masks_list.append(completion_mask)
-                
-                # Pad old logprobs to the same length
-                old_logprobs = pad_sequence(
-                    old_logprobs_list, batch_first=True, padding_value=0.0
+                old_logprobs, completion_masks = self.policy_model.get_logprobs(
+                    input_ids=training_batch["input_ids"],
+                    attention_mask=training_batch["attention_mask"],
+                    labels=training_batch["labels"],
+                    return_completion_masks=True,
                 )
                 
-                # Pad completion masks to the same length
-                completion_masks = pad_sequence(
-                    completion_masks_list, batch_first=True, padding_value=False
-                )
 
             # Calculate reference logprobs (if reference model provided)
             ref_logprobs = None
             if self.reference_model and kl_coef > 0:
                 with torch.no_grad():
-                    if hasattr(self.reference_model, "compute_response_logprobs"):
-                        ref_response_logprobs = []
-                        for prompt, response in zip(training_batch["prompts"], training_batch["responses"]):
-                            ref_response_logprobs.append(
-                                self.reference_model.compute_response_logprobs(prompt, response, self.max_length)
-                            )
-                        ref_logprobs = pad_sequence(
-                            ref_response_logprobs, batch_first=True, padding_value=0.0
-                        )
+                    ref_logprobs = self.reference_model.get_logprobs(
+                        input_ids=training_batch["input_ids"],
+                        attention_mask=training_batch["attention_mask"],
+                        labels=training_batch["labels"],
+                    )
 
             # GRPO iteration loop (step 10: for GRPO iteration = 1, ..., μ do)
             grpo_iterations = getattr(self, 'grpo_iterations_per_step', 1)

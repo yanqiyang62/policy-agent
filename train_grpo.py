@@ -278,7 +278,7 @@ def load_policy_model(
     device: torch.device,
     use_fp16: bool = False,
     use_bf16: bool = False,
-    use_flash_attention_2: bool = False,
+    use_flash_attention_2: bool = False,# TODO 删除 use_flash_attention_2 
 ) -> tuple:
     """Load policy model"""
     print(f"Loading policy model: {model_name}")
@@ -298,7 +298,7 @@ def load_policy_model(
     }
     
     # Add FlashAttention2 if requested
-    if use_flash_attention_2:
+    if use_flash_attention_2:# TODO 删除 use_flash_attention_2 
         model_kwargs["attn_implementation"] = "flash_attention_2"
     
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
@@ -310,7 +310,7 @@ def load_policy_model(
         model=model,
         tokenizer=tokenizer,
         device=device,
-        max_new_tokens=512,
+        max_new_tokens=512,# TODO 传入max_new_tokens
     )
 
     return online_model, tokenizer
@@ -478,12 +478,12 @@ def main():
 
     # Get distributed info
     world_size = 1
-    rank = 0
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
+    rank = 0 # TODO 删除rank
+    if torch.distributed.is_available() and torch.distributed.is_initialized(): # delete get rank from torch
         world_size = torch.distributed.get_world_size()
         rank = torch.distributed.get_rank()
     
-    print(f"Distributed training: world_size={world_size}, rank={rank}")
+    print(f"Distributed training: world_size={world_size}, rank={rank}")     # TODO print 修改成logger  写一个logger类
 
     # output_dir task id version augmentations by datatime
     output_dir = args.output_dir
@@ -494,9 +494,6 @@ def main():
     # Create output directory (only on rank 0)
     if rank == 0:
         os.makedirs(args.output_dir, exist_ok=True)
-
-    # Save arguments (only on rank 0)
-    if rank == 0:
         with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
             json.dump(vars(args), f, indent=2)
 
