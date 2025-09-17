@@ -5,12 +5,15 @@ import json
 import os
 import time
 import random
+import logging
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
+
+from training.logger import ConsoleLogger
 
 _MLFLOW_AVAILABLE = importlib.util.find_spec("mlflow") is not None
 import shutil
@@ -31,6 +34,7 @@ from .data_utils import (
 )
 from .deepspeed_utils import initialize_deepspeed, save_deepspeed_checkpoint
 import torch, gc
+
 
 class RolloutDataset(Dataset):
     """Rollout dataset"""
@@ -81,9 +85,13 @@ class MLflowLogger(BaseLogger):
         experiment_name: str,
         run_name: Optional[str],
         extra_params: Dict[str, Any],
+        console_logger: Optional[ConsoleLogger] = None,
     ):
+        self.console_logger = console_logger
+        
         if not _MLFLOW_AVAILABLE:
-            print("MLflow is not available. Falling back to no logging.")
+            if self.console_logger:
+                self.console_logger.warning("MLflow is not available. Falling back to no logging.")
             self.enabled = False
             return
         try:
@@ -98,8 +106,9 @@ class MLflowLogger(BaseLogger):
             if extra_params:
                 mlflow.log_params(extra_params)
         except Exception as e:
-            print(f"Failed to setup MLflow: {e}")
-            print("Continuing without MLflow logging...")
+            if self.console_logger:
+                self.console_logger.error(f"Failed to setup MLflow: {e}")
+                self.console_logger.warning("Continuing without MLflow logging...")
             self.enabled = False
         else:
             self.enabled = True
@@ -142,7 +151,8 @@ class MLflowLogger(BaseLogger):
                 model, artifact_path, registered_model_name=registered_model_name
             )
         except Exception as e:
-            print(f"Failed to log model to MLflow registry: {e}")
+            if self.console_logger:
+                self.console_logger.error(f"Failed to log model to MLflow registry: {e}")
 
     def end_run(self) -> None:
         if self.enabled:
@@ -154,13 +164,16 @@ class MLflowLogger(BaseLogger):
 class TensorBoardLogger(BaseLogger):
     """TensorBoard-based logger implementation using SummaryWriter."""
 
-    def __init__(self, log_dir: str):
+    def __init__(self, log_dir: str, console_logger: Optional[ConsoleLogger] = None):
+        self.console_logger = console_logger
+        
         try:
             os.makedirs(log_dir, exist_ok=True)
             self.writer = SummaryWriter(log_dir=log_dir)
             self._hparams_logged = False
         except Exception as e:
-            print(f"Failed to setup TensorBoard SummaryWriter: {e}")
+            if self.console_logger:
+                self.console_logger.error(f"Failed to setup TensorBoard SummaryWriter: {e}")
             self.enabled = False
         else:
             self.enabled = True
@@ -260,6 +273,7 @@ class GRPOTrainer:
         tensorboard_log_dir: Optional[str] = None,
         rank: int = 0,  # Add rank parameter
         world_size: int = 1,  # Add world_size parameter
+        console_logger: Optional[ConsoleLogger] = None,  # Add console_logger parameter
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -286,6 +300,7 @@ class GRPOTrainer:
             log_reward_details: Whether to log detailed reward information
             rank: Process rank for distributed training
             world_size: Total number of processes for distributed training
+            console_logger: Console logger instance (optional, will create one if not provided)
             **kwargs: Other parameters
         """
         self.policy_model = policy_model
@@ -306,6 +321,12 @@ class GRPOTrainer:
         self.grpo_iterations_per_step = grpo_iterations_per_step
         self.rank = rank
         self.world_size = world_size
+
+        # Use provided console logger or create a new one
+        if console_logger is not None:
+            self.console_logger = console_logger
+        else:
+            self.console_logger = ConsoleLogger("GRPO", rank=rank)
 
         # Create output directory (only on rank 0)
         if self.rank == 0:
@@ -357,10 +378,10 @@ class GRPOTrainer:
                     "log_reward_details": self.log_reward_details,
                     **kwargs,
                 }
-                self.logger = MLflowLogger(experiment_name, run_name, extra)
+                self.logger = MLflowLogger(experiment_name, run_name, extra, self.console_logger)
             elif self.logger_type == "tensorboard":
                 tb_dir = tensorboard_log_dir or os.path.join(self.output_dir, "tb_logs")
-                self.logger = TensorBoardLogger(tb_dir)
+                self.logger = TensorBoardLogger(tb_dir, self.console_logger)
                 # Log initial parameters
                 self.logger.log_params(
                     {
@@ -422,15 +443,13 @@ class GRPOTrainer:
             self.deepspeed_engine = engine
             self.optimizer = optimizer
 
-            if self.rank == 0:
-                print(
-                    f"DeepSpeed initialized with ZeRO stage {self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)}"
-                )
+            self.console_logger.info(
+                f"DeepSpeed initialized with ZeRO stage {self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)}"
+            )
 
         except Exception as e:
-            if self.rank == 0:
-                print(f"Failed to initialize DeepSpeed: {e}")
-                print("Falling back to standard training...")
+            self.console_logger.error(f"Failed to initialize DeepSpeed: {e}")
+            self.console_logger.warning("Falling back to standard training...")
             self.deepspeed_config = None
 
     def _log_rollout_conversation(
@@ -574,15 +593,14 @@ class GRPOTrainer:
         Returns:
             Training history
         """
-        if self.rank == 0:
-            print(f"Starting GRPO training with logging:")
-            print(f"  - Training samples: {len(train_root_nodes)}")
-            print(f"  - Epochs: {num_epochs}")
-            print(f"  - Dialogue turns: {num_turns}")
-            print(f"  - Responses per turn: {responses_per_turn}")
-            print(f"  - Batch size: {batch_size}")
-            print(f"  - KL coefficient: {kl_coef}")
-            print(f"  - Clipping coefficient: {clip_coef}")
+        self.console_logger.info("Starting GRPO training with logging:")
+        self.console_logger.info(f"  - Training samples: {len(train_root_nodes)}")
+        self.console_logger.info(f"  - Epochs: {num_epochs}")
+        self.console_logger.info(f"  - Dialogue turns: {num_turns}")
+        self.console_logger.info(f"  - Responses per turn: {responses_per_turn}")
+        self.console_logger.info(f"  - Batch size: {batch_size}")
+        self.console_logger.info(f"  - KL coefficient: {kl_coef}")
+        self.console_logger.info(f"  - Clipping coefficient: {clip_coef}")
 
         start_time = time.time()
 
@@ -603,8 +621,7 @@ class GRPOTrainer:
 
         for epoch in range(num_epochs):
             self.epoch = epoch
-            if self.rank == 0:
-                print(f"\n=== Epoch {epoch + 1}/{num_epochs} ===")
+            self.console_logger.info(f"\n=== Epoch {epoch + 1}/{num_epochs} ===")
 
             # Train one epoch
             train_metrics = self._train_epoch(
@@ -663,8 +680,7 @@ class GRPOTrainer:
                 pass
 
         total_time = time.time() - start_time
-        if self.rank == 0:
-            print(f"\nTraining completed! Total time: {total_time:.2f} seconds")
+        self.console_logger.info(f"\nTraining completed! Total time: {total_time:.2f} seconds")
 
         # Save final model and artifacts (only on rank 0)
         if self.rank == 0:
@@ -764,9 +780,8 @@ class GRPOTrainer:
             # Calculate rewards
             rewards = [item["reward"] for item in batch_data]
             epoch_rewards.extend(rewards)
-            if self.rank == 0:
-                print(f"mean reward: {np.mean(rewards)}")
-            # continue
+            self.console_logger.debug(f"mean reward: {np.mean(rewards)}")
+            
             # Prepare training batch
             training_batch = self.data_collator(batch_data)
 
@@ -885,8 +900,7 @@ class GRPOTrainer:
     ) -> Dict[str, Any]:
         """Evaluate model with logging"""
 
-        if self.rank == 0:
-            print("Starting evaluation...")
+        self.console_logger.info("Starting evaluation...")
         self.policy_model.eval()
 
         eval_rewards = []
@@ -923,14 +937,13 @@ class GRPOTrainer:
             "eval_num_samples": len(eval_rewards),
         }
 
-        if self.rank == 0:
-            print(
-                f"Evaluation completed - Average reward: {eval_metrics['eval_avg_reward']:.4f}"
-            )
+        self.console_logger.info(
+            f"Evaluation completed - Average reward: {eval_metrics['eval_avg_reward']:.4f}"
+        )
 
-            # Log some conversation samples
-            if eval_conversations:
-                self._log_conversation_samples(eval_conversations[:3])
+        # Log some conversation samples
+        if eval_conversations:
+            self._log_conversation_samples(eval_conversations[:3])
 
         return eval_metrics
 
@@ -952,26 +965,25 @@ class GRPOTrainer:
         if self.logger.enabled:
             self.logger.log_metrics(log_data, step=self.global_step)
 
-        if self.rank == 0:
-            print(
-                f"Step {self.global_step}: Loss={log_data['loss']:.4f}, "
-                f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}"
-            )
+        self.console_logger.info(
+            f"Step {self.global_step}: Loss={log_data['loss']:.4f}, "
+            f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}"
+        )
 
     def _log_conversation_samples(
         self, conversations: List[List[Dict[str, str]]]
     ) -> None:
         """Log conversation samples"""
 
-        print("\n=== Conversation Samples ===")
+        self.console_logger.info("\n=== Conversation Samples ===")
         for i, conversation in enumerate(conversations):
-            print(f"\n--- Conversation {i+1} ---")
+            self.console_logger.info(f"\n--- Conversation {i+1} ---")
             for turn in conversation:
                 role_display = "🧑" if turn["role"] == "user" else "🤖"
-                print(
+                self.console_logger.info(
                     f"{role_display} {turn['role'].title()}: {turn['content'][:100]}..."
                 )
-        print("\n" + "=" * 50)
+        self.console_logger.info("\n" + "=" * 50)
 
     def _save_checkpoint(self, tag: str = "latest") -> None:
         """Save checkpoint with logging"""
@@ -1008,8 +1020,7 @@ class GRPOTrainer:
         # if self.logger.enabled:
             # self.logger.log_artifact(checkpoint_dir, f"checkpoints/{tag}")
 
-        if self.rank == 0:
-            print(f"Checkpoint saved: {tag}")
+        self.console_logger.info(f"Checkpoint saved: {tag}")
 
     def _save_best_model(self) -> None:
         """Save best model with logging"""
@@ -1020,8 +1031,7 @@ class GRPOTrainer:
         if self.logger.enabled:
             self.logger.log_artifact(best_model_dir, "best_model")
 
-        if self.rank == 0:
-            print(f"Best model saved (reward: {self.best_reward:.4f})")
+        self.console_logger.info(f"Best model saved (reward: {self.best_reward:.4f})")
 
     def _save_final_model(self) -> None:
         """Save final model and artifacts"""
@@ -1045,8 +1055,7 @@ class GRPOTrainer:
             with open(reward_history_path, "w", encoding="utf-8") as f:
                 json.dump(self.reward_history, f, indent=2, ensure_ascii=False)
 
-        if self.rank == 0:
-            print(f"Final model and training history saved to: {self.output_dir}")
+        self.console_logger.info(f"Final model and training history saved to: {self.output_dir}")
 
     def _log_final_artifacts(self) -> None:
         """Log final artifacts to MLflow"""

@@ -7,6 +7,7 @@ Integrates rollout, GRPO loss, DeepSpeed and different types of models
 import argparse
 import json
 import os
+import logging
 from typing import List, Optional
 import datetime
 
@@ -16,7 +17,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from models import InferenceModel, OnlineModel, OpenAIModel
 from rollouts import BeamSearchRollout, DialogueNode, ScenarioConfigLoader
 from rollouts.base import MaxDepthTermination, RuleBasedTermination
-from training import GRPOTrainer, setup_deepspeed_config
+from training import GRPOTrainer, setup_deepspeed_config, ConsoleLogger
 
 
 def parse_args():
@@ -104,7 +105,18 @@ def parse_args():
     parser.add_argument(
         "--return_logprobs", action="store_true", help="Whether to return return_logprobs in rollout"
     )
-
+    parser.add_argument(
+        "--max_policy_tokens", type=int, default=512, help="Maximum number of tokens for policy model"
+    )
+    parser.add_argument(
+        "--max_actor_tokens", type=int, default=512, help="Maximum number of tokens for actor model"
+    )
+    parser.add_argument(
+        "--rollout_temperature", type=float, default=0.8, help="Temperature for rollout"
+    )
+    parser.add_argument(
+        "--rollout_top_p", type=float, default=0.99, help="Top-p for rollout"
+    )
     # DeepSpeed arguments
     parser.add_argument(
         "--use_deepspeed", action="store_true", help="Whether to use DeepSpeed"
@@ -138,11 +150,6 @@ def parse_args():
     )
     parser.add_argument(
         "--gradient_accumulation_steps", type=int, default=1, help="Gradient accumulation steps"
-    )
-    parser.add_argument(
-        "--use_flash_attention_2",
-        action="store_true",
-        help="Whether to use FlashAttention2 for attention implementation",
     )
 
     # Output arguments
@@ -278,10 +285,14 @@ def load_policy_model(
     device: torch.device,
     use_fp16: bool = False,
     use_bf16: bool = False,
-    use_flash_attention_2: bool = False,# TODO 删除 use_flash_attention_2 
+    max_tokens: int = 512,
+    console_logger: Optional[ConsoleLogger] = None,
 ) -> tuple:
     """Load policy model"""
-    print(f"Loading policy model: {model_name}")
+    if console_logger:
+        console_logger.info(f"Loading policy model: {model_name}")
+    else:
+        print(f"Loading policy model: {model_name}")
 
     # Load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
@@ -297,12 +308,7 @@ def load_policy_model(
         "use_cache":False
     }
     
-    # Add FlashAttention2 if requested
-    if use_flash_attention_2:# TODO 删除 use_flash_attention_2 
-        model_kwargs["attn_implementation"] = "flash_attention_2"
-    
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
-
 
     # Create OnlineModel
     online_model = OnlineModel(
@@ -310,7 +316,7 @@ def load_policy_model(
         model=model,
         tokenizer=tokenizer,
         device=device,
-        max_new_tokens=512,# TODO 传入max_new_tokens
+        max_new_tokens=max_tokens,
     )
 
     return online_model, tokenizer
@@ -324,6 +330,8 @@ def create_actor_model(
     openai_api_key: Optional[str] = None,
     openai_model: str = "gpt-3.5-turbo",
     openai_base_url: Optional[str] = None,
+    max_tokens: int = 512,
+    console_logger: Optional[ConsoleLogger] = None,
     **kwargs,
 ):
     """Create Actor model"""
@@ -335,7 +343,10 @@ def create_actor_model(
         if not actor_model_name:
             raise ValueError("Must specify actor_model_name when using inference model")
 
-        print(f"Creating inference Actor model: {actor_model_name}")
+        if console_logger:
+            console_logger.info(f"Creating inference Actor model: {actor_model_name}")
+        else:
+            print(f"Creating inference Actor model: {actor_model_name}")
         actor_model = InferenceModel(
             name="actor_inference",
             model=actor_model_name,
@@ -346,7 +357,10 @@ def create_actor_model(
         return actor_model
 
     elif actor_type == "openai":
-        print(f"Creating OpenAI Actor model: {openai_model}")
+        if console_logger:
+            console_logger.info(f"Creating OpenAI Actor model: {openai_model}")
+        else:
+            print(f"Creating OpenAI Actor model: {openai_model}")
         api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise ValueError("OPENAI_API_KEY not set, please set OPENAI_API_KEY or --openai_api_key")
@@ -356,7 +370,7 @@ def create_actor_model(
             model_name=openai_model,
             api_key=api_key,
             base_url=openai_base_url,
-            max_tokens=512,
+            max_tokens=max_tokens,
             **kwargs,
         )
         return actor_model
@@ -372,6 +386,8 @@ def create_rollout(
     beam_width: int,
     max_depth: int,
     rollout_sampling: bool = False,
+    rollout_temperature: float = 0.8,
+    rollout_top_p: float = 0.99,
     **kwargs,
 ):
     """Create Rollout instance"""
@@ -408,7 +424,7 @@ def create_rollout(
             actor_model=actor_model,
             termination_conditions=termination_conditions,
             beam_width=beam_width,
-            generation_config={"temperature": 0.8, "top_p": 0.99},
+            generation_config={"temperature": rollout_temperature, "top_p": rollout_top_p},
             rollout_sampling=rollout_sampling,
         )
     else:
@@ -474,16 +490,16 @@ def main():
 
     # Setup device
     device = setup_device(args.device)
-    print(f"Using device: {device}")
-
-    # Get distributed info
-    world_size = 1
-    rank = 0 # TODO 删除rank
-    if torch.distributed.is_available() and torch.distributed.is_initialized(): # delete get rank from torch
-        world_size = torch.distributed.get_world_size()
-        rank = torch.distributed.get_rank()
     
-    print(f"Distributed training: world_size={world_size}, rank={rank}")     # TODO print 修改成logger  写一个logger类
+    # Get distributed info
+    world_size = args.world_size
+    # deepspeed automatically sets local_rank
+    rank = args.local_rank
+    
+    # Initialize unified console logger
+    console_logger = ConsoleLogger("GRPO", rank=rank)
+    console_logger.info(f"Using device: {device}")
+    console_logger.info(f"Distributed training: world_size={world_size}, rank={rank}")
 
     # output_dir task id version augmentations by datatime
     output_dir = args.output_dir
@@ -503,19 +519,21 @@ def main():
                                 device, 
                                 args.fp16, 
                                 args.bf16, 
-                                args.use_flash_attention_2
+                                args.max_policy_tokens,
+                                console_logger,
                             )
 
     # Create reference model (if specified)
     reference_model = None
     if args.reference_model_name:
-        print(f"Loading reference model: {args.reference_model_name}")
+        console_logger.info(f"Loading reference model: {args.reference_model_name}")
         reference_model, _ = load_policy_model(
             args.reference_model_name, 
             device, 
             args.fp16, 
             args.bf16, 
-            args.use_flash_attention_2
+            args.max_policy_tokens,
+            console_logger,
         )
         reference_model.eval()  # Reference model always in evaluation mode
 
@@ -528,6 +546,8 @@ def main():
         args.openai_api_key,
         args.openai_model,
         args.openai_base_url,
+        args.max_actor_tokens,
+        console_logger,
     )
 
     # Create Rollout
@@ -559,13 +579,12 @@ def main():
                 offload_param=args.offload_param,
                 save_config_path=os.path.join(args.output_dir, "deepspeed_config.json"),
             )
-    from pprint import pprint
-    pprint(deepspeed_config)
+
     # Import UDF and reward model functions if provided
     reward_udf = _import_callable(args.reward_udf)
     reward_model_fn = _import_callable(args.reward_model_fn)
 
-    # Create Trainer
+    # Create Trainer with the unified console logger
     trainer = GRPOTrainer(
         policy_model=policy_model,
         rollout=rollout,
@@ -580,14 +599,20 @@ def main():
         eval_steps=args.eval_steps,
         max_length=args.max_length,
         gradient_checkpointing=args.gradient_checkpointing,
-        use_wandb=args.use_wandb,
-        rank=rank,  # 添加这行
-        world_size=world_size,  # 添加这行
+        rank=rank,
+        world_size=world_size,
+        console_logger=console_logger,  # Pass the unified logger
+        experiment_name=args.experiment_name,
+        run_name=args.run_name,
+        log_rollout_history=args.log_rollout_history,
+        log_reward_details=args.log_reward_details,
+        logger_type=args.log_type,
+        tensorboard_log_dir=args.tensorboard_log_dir,
     )
 
     # Create training data
     if rank == 0:
-        print("Creating training data...")
+        console_logger.info("Creating training data...")
     train_root_nodes = create_training_data(args)
 
     # Split data for distributed training
@@ -608,14 +633,14 @@ def main():
         eval_root_nodes = []
 
     if rank == 0:
-        print(f"Training samples: {len(train_root_nodes)}")
+        console_logger.info(f"Training samples: {len(train_root_nodes)}")
         if args.do_evaluation:
-            print(f"Evaluation samples: {len(eval_root_nodes)}")
+            console_logger.info(f"Evaluation samples: {len(eval_root_nodes)}")
         else:
-            print("Evaluation disabled (do_evaluation=False)")
+            console_logger.info("Evaluation disabled (do_evaluation=False)")
 
     # Start training
-    print("\nStarting GRPO training...")
+    console_logger.info("\nStarting GRPO training...")
     training_results = trainer.train(
         train_root_nodes=train_root_nodes,
         num_epochs=args.num_epochs,
@@ -642,10 +667,10 @@ def main():
                     serializable_results[k] = v
             json.dump(serializable_results, f, indent=2)
 
-        print(f"\nTraining completed!")
-        print(f"Best reward: {training_results['best_reward']:.4f}")
-        print(f"Total training time: {training_results['total_time']:.2f} seconds")
-        print(f"Results saved to: {args.output_dir}")
+        console_logger.info(f"\nTraining completed!")
+        console_logger.info(f"Best reward: {training_results['best_reward']:.4f}")
+        console_logger.info(f"Total training time: {training_results['total_time']:.2f} seconds")
+        console_logger.info(f"Results saved to: {args.output_dir}")
 
 
 if __name__ == "__main__":
