@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import time
+import random
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
@@ -707,6 +708,11 @@ class GRPOTrainer:
         # Process training data in batches
         num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
 
+        random.shuffle(train_root_nodes)
+        # clear train_root_nodes children
+        for root_node in train_root_nodes:
+            root_node.children = []
+
         if self.rank == 0:
             progress_bar = tqdm(range(num_batches), desc=f"Training Epoch {self.epoch + 1}")
         else:
@@ -727,6 +733,10 @@ class GRPOTrainer:
                 **kwargs,
             )
 
+            #  check batch_data length
+            real_batch_size = end_idx - start_idx
+            assert len(batch_data) == (real_batch_size) * responses_per_turn, f"batch_data length: {len(batch_data)}, " \
+                               f"batch_size: {real_batch_size}, responses_per_turn: {responses_per_turn}"
             if not batch_data:
                 continue
 
