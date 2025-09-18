@@ -2,7 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
-
+debug_outputs/
 # C extensions
 *.so
 
