@@ -1,39 +1,38 @@
 """GRPO trainer with pluggable logging backends (MLflow or TensorBoard)"""
 
+import gc
 import importlib.util
 import json
 import os
-import time
 import random
-import logging
+import shutil
+import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
-from tqdm import tqdm
-
-from training.logger import ConsoleLogger
-
-_MLFLOW_AVAILABLE = importlib.util.find_spec("mlflow") is not None
-import shutil
-from datetime import datetime
-
 from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
 from losses.grpo import GrpoLoss
 from models.base import ModelInterface
 from models.online_model import OnlineModel
 from rollouts.base import BaseRollout
 from rollouts.dialogue_node import DialogueNode
+from training.logger import ConsoleLogger
 
 from .data_utils import (
     RolloutDataCollator,
     compute_rewards_from_tree,
     create_training_batch,
+    execute_rollout_batch,
+    parse_rollout_data,
 )
 from .deepspeed_utils import initialize_deepspeed, save_deepspeed_checkpoint
-import torch, gc
+
+_MLFLOW_AVAILABLE = importlib.util.find_spec("mlflow") is not None
 
 
 class RolloutDataset(Dataset):
@@ -274,6 +273,7 @@ class GRPOTrainer:
         rank: int = 0,  # Add rank parameter
         world_size: int = 1,  # Add world_size parameter
         console_logger: Optional[ConsoleLogger] = None,  # Add console_logger parameter
+        rollout_use_vllm: bool = False,
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -301,6 +301,7 @@ class GRPOTrainer:
             rank: Process rank for distributed training
             world_size: Total number of processes for distributed training
             console_logger: Console logger instance (optional, will create one if not provided)
+            rollout_use_vllm: Whether to use vllm for rollout
             **kwargs: Other parameters
         """
         self.policy_model = policy_model
@@ -321,7 +322,7 @@ class GRPOTrainer:
         self.grpo_iterations_per_step = grpo_iterations_per_step
         self.rank = rank
         self.world_size = world_size
-
+        self.rollout_use_vllm = rollout_use_vllm
         # Use provided console logger or create a new one
         if console_logger is not None:
             self.console_logger = console_logger
@@ -564,6 +565,31 @@ class GRPOTrainer:
             step=step,
         )
 
+    def _broadcast_dialogue_nodes(self, root_nodes: List[DialogueNode], src_rank: int) -> List[DialogueNode]:
+        """Broadcasts DialogueNode objects from src_rank to all ranks.
+        
+        Args:
+            root_nodes: List of DialogueNode objects to broadcast
+            src_rank: Source rank to broadcast from
+            
+        Returns:
+            Broadcasted DialogueNode objects
+        """
+        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+            return root_nodes
+
+        # Ensure root_nodes is a list
+        if not isinstance(root_nodes, list):
+            raise ValueError("root_nodes must be a list.")
+        
+        # Use all_gather_object to collect data from all ranks
+        # Since only src_rank has data, others will have empty lists
+        gathered_lists = [None for _ in range(torch.distributed.get_world_size())]
+        torch.distributed.all_gather_object(gathered_lists, root_nodes)
+
+        # Flatten the gathered lists into a single list
+        return [item for lst in gathered_lists for item in lst if lst is not None]
+
     def train(
         self,
         train_root_nodes: List[DialogueNode],
@@ -594,13 +620,13 @@ class GRPOTrainer:
             Training history
         """
         self.console_logger.info("Starting GRPO training with logging:")
-        self.console_logger.info(f"  - Training samples: {len(train_root_nodes)}")
-        self.console_logger.info(f"  - Epochs: {num_epochs}")
-        self.console_logger.info(f"  - Dialogue turns: {num_turns}")
-        self.console_logger.info(f"  - Responses per turn: {responses_per_turn}")
-        self.console_logger.info(f"  - Batch size: {batch_size}")
-        self.console_logger.info(f"  - KL coefficient: {kl_coef}")
-        self.console_logger.info(f"  - Clipping coefficient: {clip_coef}")
+        self.console_logger.info(f"Training samples: {len(train_root_nodes)}")
+        self.console_logger.info(f"Epochs: {num_epochs}")
+        self.console_logger.info(f"Dialogue turns: {num_turns}")
+        self.console_logger.info(f"Responses per turn: {responses_per_turn}")
+        self.console_logger.info(f"Batch size: {batch_size}")
+        self.console_logger.info(f"KL coefficient: {kl_coef}")
+        self.console_logger.info(f"Clipping coefficient: {clip_coef}")
 
         start_time = time.time()
 
@@ -739,20 +765,89 @@ class GRPOTrainer:
             end_idx = min(start_idx + batch_size, len(train_root_nodes))
             batch_root_nodes = train_root_nodes[start_idx:end_idx]
 
-            # Execute rollout to generate training data
-            batch_data = create_training_batch(
-                rollout=self.rollout,
-                root_nodes=batch_root_nodes,
-                num_turns=num_turns,
-                responses_per_turn=responses_per_turn,
-                reward_function=self.reward_function,
-                **kwargs,
-            )
+            # if rollout_use_vllm, gather all batch_root_nodes to rank 0, do rollout, then scatter results
+            if self.rollout_use_vllm:
+                leader_rank = 0
 
-            #  check batch_data length
-            real_batch_size = end_idx - start_idx
-            assert len(batch_data) == (real_batch_size) * responses_per_turn, f"batch_data length: {len(batch_data)}, " \
-                               f"batch_size: {real_batch_size}, responses_per_turn: {responses_per_turn}"
+                # Gather full params on rank 0 so rollout can run there without ZeRO collectives
+                # with deepspeed.zero.GatheredParameters(params, modifier_rank=leader_rank):
+                # params = list(self.policy_model.model.parameters())
+                # TODO： adapt zero 3
+
+                # Gather each rank's local batch_root_nodes to the leader
+                combined_root_nodes = batch_root_nodes
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    world_size = max(1, self.world_size)
+                    gathered_lists = [None for _ in range(world_size)]
+                    torch.distributed.all_gather_object(gathered_lists, batch_root_nodes)
+                    if self.rank == leader_rank:
+                        combined_root_nodes = []
+                        for lst in gathered_lists:
+                            if lst: 
+                                combined_root_nodes.extend(lst)
+                    else:
+                        combined_root_nodes = []
+                else:
+                    combined_root_nodes = batch_root_nodes if self.rank == leader_rank else []
+
+
+                if self.rank == leader_rank:                
+                    # !!Only leader rank updates model parameters to vllm  and do rollout
+                    # Update model parameters to vllm on rank leader_rank
+                    self.rollout.policy_model.update_model_parameters(self.policy_model.model)
+                    self.rollout.policy_model.reset_prefix_cache()
+                    self.console_logger.info("Updated model parameters to vllm")
+                    
+                    # Execute rollout on all combined root nodes
+                    updated_root_nodes = execute_rollout_batch(
+                        rollout=self.rollout,
+                        root_nodes=combined_root_nodes,
+                        num_turns=num_turns,
+                        responses_per_turn=responses_per_turn,
+                        reward_function=self.reward_function,
+                        **kwargs,
+                    )
+                    
+                    # Store the processed root nodes for broadcasting
+                    processed_root_nodes = updated_root_nodes
+                else:
+                    processed_root_nodes = []
+                
+                # wait for all ranks to finish rollout
+                torch.distributed.barrier()
+                
+                # Broadcast processed root nodes from leader to all ranks
+                processed_root_nodes = self._broadcast_dialogue_nodes(processed_root_nodes, src_rank=leader_rank)
+                
+                # Each rank extracts its own portion of root nodes
+                if self.rank != leader_rank:
+                    # Calculate which portion belongs to this rank
+                    local_batch_size = len(batch_root_nodes)
+                    start_idx = self.rank * local_batch_size
+                    end_idx = start_idx + local_batch_size
+                    local_updated_root_nodes = processed_root_nodes[start_idx:end_idx]
+                else:
+                    # Leader rank gets its original portion
+                    local_updated_root_nodes = processed_root_nodes[:len(batch_root_nodes)]
+                
+                # Each rank parses its own rollout data
+                batch_data = parse_rollout_data(local_updated_root_nodes, batch_root_nodes)
+            
+            else: # local rollout
+                # Execute rollout to generate training data
+                batch_data = create_training_batch(
+                    rollout=self.rollout,
+                    root_nodes=batch_root_nodes,
+                    num_turns=num_turns,
+                    responses_per_turn=responses_per_turn,
+                    reward_function=self.reward_function,
+                    **kwargs,
+                )
+
+            # Check batch_data length
+            real_batch_size = len(batch_root_nodes)
+            assert len(batch_data) == real_batch_size * responses_per_turn, f"batch_data length: {len(batch_data)}, " \
+                               f"expected: {real_batch_size * responses_per_turn}, real_batch_size: {real_batch_size}, responses_per_turn: {responses_per_turn}"
             if not batch_data:
                 continue
 
@@ -872,13 +967,12 @@ class GRPOTrainer:
             if self.global_step % self.logging_steps == 0 and self.rank == 0:
                 self._log_training_step(loss_outputs, rewards)
 
-            # 显式释放GPU内存 - 在每个batch结束后清理
+            # Clean up GPU memory after each batch
             del batch_data, training_batch, old_logprobs, current_logprobs, loss_outputs
             if ref_logprobs is not None:
                 del ref_logprobs
             
-            # 强制垃圾回收和GPU缓存清理
-            import gc
+            # Force garbage collection and GPU cache cleanup
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1016,7 +1110,7 @@ class GRPOTrainer:
             }
             torch.save(state_dict, os.path.join(checkpoint_path, "training_state.pt"))
 
-        # 注释掉MLflow中的checkpoint保存 - 避免上传大模型文件
+        # Skip MLflow checkpoint logging to avoid uploading large model files
         # if self.logger.enabled:
             # self.logger.log_artifact(checkpoint_dir, f"checkpoints/{tag}")
 
@@ -1027,7 +1121,7 @@ class GRPOTrainer:
         best_model_dir = os.path.join(self.output_dir, "best_model")
         self.policy_model.save_model(best_model_dir)
 
-        # 注释掉MLflow中的模型保存 - 避免每个epoch都上传大模型文件
+        # Skip MLflow model logging to avoid uploading large model files each epoch
         if self.logger.enabled:
             self.logger.log_artifact(best_model_dir, "best_model")
 
@@ -1059,10 +1153,10 @@ class GRPOTrainer:
 
     def _log_final_artifacts(self) -> None:
         """Log final artifacts to MLflow"""
-        # 注释掉最终模型保存到MLflow - 避免上传大模型文件
+        # Skip final model logging to MLflow to avoid uploading large model files
         # final_model_dir = os.path.join(self.output_dir, "final_model")
         # if self.logger.enabled and os.path.exists(final_model_dir):
-        #     self.logger.log_artifact(final_model_dir, "final_model")
+            # self.logger.log_artifact(final_model_dir, "final_model")
 
         # Log training history
         history_path = os.path.join(self.output_dir, "training_history.json")
@@ -1079,7 +1173,7 @@ class GRPOTrainer:
         if self.logger.enabled and os.path.exists(reward_history_path):
             self.logger.log_artifact(reward_history_path, "reward_history.json")
 
-        # 注释掉模型保存到MLflow - 不保存模型
+        # Skip model logging to MLflow
         # self.logger.log_model(
         #     self.policy_model.model,
         #     "model",

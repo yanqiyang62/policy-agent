@@ -4,6 +4,7 @@ from .base import BaseModel, ModelInterface, ModelType
 from .inference_model import InferenceModel
 from .online_model import OnlineModel
 from .openai_model import OpenAIModel
+from .vllm_model import VLLMModel
 
 __all__ = [
     "BaseModel",
@@ -12,4 +13,5 @@ __all__ = [
     "OnlineModel",
     "InferenceModel",
     "OpenAIModel",
+    "VLLMModel",
 ]

@@ -93,6 +93,7 @@ class BaseRollout(ABC):
         termination_conditions: Optional[List[TerminationCondition]] = None,
         max_width: int = 4,
         generation_config: Optional[Dict[str, Any]] = None,
+        use_actor_for_assistant: bool = False,
     ):
         """Initialize base rollout.
 
@@ -102,12 +103,14 @@ class BaseRollout(ABC):
             termination_conditions: List of conditions that stop search
             max_width: Maximum branching factor / beam width
             generation_config: Default generation parameters
+            use_actor_for_assistant: If True, use actor_model for assistant turns as well
         """
         self.policy_model = policy_model
         self.actor_model = actor_model or policy_model
         self.termination_conditions = termination_conditions or []
         self.max_width = max_width
         self.generation_config = generation_config or {}
+        self.use_actor_for_assistant = use_actor_for_assistant
 
         # Default generation settings
         self.default_gen_config = {
@@ -230,10 +233,13 @@ class BaseRollout(ABC):
         # - When assistant responds, use policy_model
         # - Otherwise (e.g., user turn), use actor_model
         if model is None:
-            if next_role == "assistant":
-                model_to_use = self.policy_model
-            else:
+            if self.use_actor_for_assistant:
                 model_to_use = self.actor_model
+            else:
+                if next_role == "assistant":
+                    model_to_use = self.policy_model
+                else:
+                    model_to_use = self.actor_model
         else:
             model_to_use = model
 

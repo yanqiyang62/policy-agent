@@ -32,6 +32,7 @@ class BeamSearchRollout(BaseRollout):
         rollout_sampling: bool = False,
         expand_all_nodes: bool = True,
         score_function: Optional[callable] = None,
+        use_actor_for_assistant: bool = False,
     ):
         """Initialize beam search rollout.
 
@@ -50,6 +51,7 @@ class BeamSearchRollout(BaseRollout):
             termination_conditions=termination_conditions,
             max_width=beam_width,
             generation_config=generation_config,
+            use_actor_for_assistant=use_actor_for_assistant,
         )
 
         self.rollout_sampling = rollout_sampling

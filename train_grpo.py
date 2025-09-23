@@ -8,16 +8,20 @@ import argparse
 import json
 import os
 import logging
-from typing import List, Optional
+import sys
+import traceback
+from typing import Any, List, Optional
 import datetime
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from models import InferenceModel, OnlineModel, OpenAIModel
+from models.vllm_model import VLLMModel
 from rollouts import BeamSearchRollout, DialogueNode, ScenarioConfigLoader
 from rollouts.base import MaxDepthTermination, RuleBasedTermination
 from training import GRPOTrainer, setup_deepspeed_config, ConsoleLogger
+from utils.vllm_client import VLLMClient
 
 
 def parse_args():
@@ -116,6 +120,12 @@ def parse_args():
     )
     parser.add_argument(
         "--rollout_top_p", type=float, default=0.99, help="Top-p for rollout"
+    )
+    parser.add_argument(
+        "--rollout_use_vllm", action="store_true", help="Whether to use vllm for rollout"
+    )
+    parser.add_argument(
+        "--rollout_vllm_base_url", type=str, default="http://localhost:51216", help="Base URL for vllm"
     )
     # DeepSpeed arguments
     parser.add_argument(
@@ -378,6 +388,32 @@ def create_actor_model(
     else:
         raise ValueError(f"Unsupported actor model type: {actor_type}")
 
+def create_vllm_model(
+    model_name: str,
+    tokenizer: Any,
+    vllm_client: VLLMClient,
+    device: torch.device,
+    use_fp16: bool = False,
+    use_bf16: bool = False,
+    max_tokens: int = 512,
+    console_logger: Optional[ConsoleLogger] = None,
+) -> tuple:
+    """Create VLLM model"""
+    if not vllm_client:
+        raise ValueError("vllm_client is required")
+
+    return VLLMModel(
+        name="vllm_model",
+        tokenizer=tokenizer,
+        model=model_name,
+        vllm_client=vllm_client,
+        device=device,
+        use_fp16=use_fp16,
+        use_bf16=use_bf16,
+        max_tokens=max_tokens,
+        console_logger=console_logger,
+    )
+
 
 def create_rollout(
     rollout_type: str,
@@ -388,6 +424,7 @@ def create_rollout(
     rollout_sampling: bool = False,
     rollout_temperature: float = 0.8,
     rollout_top_p: float = 0.99,
+    use_actor_for_assistant: bool = False,
     **kwargs,
 ):
     """Create Rollout instance"""
@@ -426,6 +463,7 @@ def create_rollout(
             beam_width=beam_width,
             generation_config={"temperature": rollout_temperature, "top_p": rollout_top_p},
             rollout_sampling=rollout_sampling,
+            use_actor_for_assistant=use_actor_for_assistant,
         )
     else:
         raise ValueError(
@@ -469,18 +507,23 @@ def create_training_data(args) -> List[DialogueNode]:
 
 
 def split_data_for_distributed(data: List, world_size: int, rank: int) -> List:
-    """Split data across distributed processes"""
-    if world_size == 1:
+    """Split data across distributed processes ensuring equal steps per rank.
+
+    Drops remainder to keep batch counts synchronized across ranks to avoid NCCL deadlocks with ZeRO-3.
+    """
+    if world_size <= 1:
         return data
-    
-    # Calculate chunk size
+    if not data:
+        return data
+
+    # Drop remainder for perfect balance
     chunk_size = len(data) // world_size
-    remainder = len(data) % world_size
-    
-    # Calculate start and end indices for this rank
-    start_idx = rank * chunk_size + min(rank, remainder)
-    end_idx = start_idx + chunk_size + (1 if rank < remainder else 0)
-    
+    if chunk_size == 0:
+        # Not enough samples to split; let every rank process the full data
+        return data
+
+    start_idx = rank * chunk_size
+    end_idx = start_idx + chunk_size
     return data[start_idx:end_idx]
 
 
@@ -492,9 +535,10 @@ def main():
     device = setup_device(args.device)
     
     # Get distributed info
-    world_size = args.world_size
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
     # deepspeed automatically sets local_rank
     rank = args.local_rank
+    torch.cuda.set_device(args.local_rank)
     
     # Initialize unified console logger
     console_logger = ConsoleLogger("GRPO", rank=rank)
@@ -550,15 +594,43 @@ def main():
         console_logger,
     )
 
+    rollout_model = policy_model
+
+    vllm_client = None
+    if args.rollout_use_vllm:
+        if rank == 0:
+            vllm_client = VLLMClient(
+                base_url=args.rollout_vllm_base_url,
+                connection_timeout=240.0
+            )
+            vllm_client.init_communicator(device=torch.cuda.current_device())
+
+            rollout_model = create_vllm_model(
+                model_name=args.policy_model_name,
+                tokenizer=tokenizer,
+                vllm_client=vllm_client,
+                device=device,
+                use_fp16=args.fp16,
+                use_bf16=args.bf16,
+                max_tokens=args.max_policy_tokens,
+                console_logger=console_logger,
+            )
+            
+        else:
+            rollout_model = None
+
     # Create Rollout
-    rollout = create_rollout(
-        args.rollout_type,
-        policy_model,
-        actor_model,
-        args.beam_width,
-        args.max_depth,
-        args.rollout_sampling
-    )
+    rollout = None
+    if rollout_model is not None:
+        rollout = create_rollout(
+            args.rollout_type,
+            rollout_model,
+            actor_model,
+            args.beam_width,
+            args.max_depth,
+            args.rollout_sampling,
+            use_actor_for_assistant=(args.use_deepspeed and args.zero_stage == 3)
+        )
 
     # DeepSpeed configuration
     deepspeed_config = None
@@ -608,15 +680,14 @@ def main():
         log_reward_details=args.log_reward_details,
         logger_type=args.log_type,
         tensorboard_log_dir=args.tensorboard_log_dir,
+        rollout_use_vllm=args.rollout_use_vllm,
+        vllm_client=vllm_client,
     )
 
     # Create training data
     if rank == 0:
         console_logger.info("Creating training data...")
     train_root_nodes = create_training_data(args)
-
-    # Split data for distributed training
-    train_root_nodes = split_data_for_distributed(train_root_nodes, world_size, rank)
 
     # 根据 do_evaluation 参数决定是否分割验证数据
     if args.do_evaluation:
@@ -641,18 +712,26 @@ def main():
 
     # Start training
     console_logger.info("\nStarting GRPO training...")
-    training_results = trainer.train(
-        train_root_nodes=train_root_nodes,
-        num_epochs=args.num_epochs,
-        num_turns=args.num_turns,
-        responses_per_turn=args.responses_per_turn,
-        batch_size=args.batch_size,
-        eval_root_nodes=eval_root_nodes,
-        kl_coef=args.kl_coef,
-        clip_coef=args.clip_coef,
-        do_evaluation=args.do_evaluation,
-        return_logprobs=args.return_logprobs,
-    )
+
+    try:
+        training_results = trainer.train(
+            train_root_nodes=train_root_nodes,
+            num_epochs=args.num_epochs,
+            num_turns=args.num_turns,
+            responses_per_turn=args.responses_per_turn,
+            batch_size=args.batch_size,
+            eval_root_nodes=eval_root_nodes,
+            kl_coef=args.kl_coef,
+            clip_coef=args.clip_coef,
+            do_evaluation=args.do_evaluation,
+            return_logprobs=args.return_logprobs,
+        )
+    except Exception as e:
+        console_logger.error(f"Training failed: {e}")
+        if vllm_client:
+            vllm_client.close_communicator()
+        traceback.print_exc()
+        sys.exit(1)
 
     # Save training results (only on rank 0)
     if rank == 0:

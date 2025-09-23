@@ -165,15 +165,15 @@ class RolloutDataCollator:
         return formatted
 
 
-def create_training_batch(
+def execute_rollout_batch(
     rollout: BaseRollout,
     root_nodes: List[DialogueNode],
     num_turns: int = 3,
     responses_per_turn: int = 2,
     reward_function: Optional[callable] = None,
     **rollout_kwargs: Any
-) -> List[Dict[str, Any]]:
-    """Create training batch from rollout results
+) -> List[DialogueNode]:
+    """Execute rollout on a batch of root nodes
     
     Args:
         rollout: Rollout instance
@@ -184,12 +184,12 @@ def create_training_batch(
         **rollout_kwargs: Additional rollout arguments
         
     Returns:
-        Training data batch
+        List of updated root nodes after rollout
     """
-    batch_data = []
+    updated_root_nodes = []
     
-    for group_id, root_node in enumerate(root_nodes):
-        # Executerollout
+    for root_node in root_nodes:
+        # Execute rollout
         updated_root, conversation_histories = rollout.rollout(
             root_node=root_node,
             num_turns=num_turns,
@@ -201,6 +201,27 @@ def create_training_batch(
         if reward_function is not None:
             compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
         
+        updated_root_nodes.append(updated_root)
+    
+    return updated_root_nodes
+
+
+def parse_rollout_data(
+    updated_root_nodes: List[DialogueNode],
+    original_root_nodes: Optional[List[DialogueNode]] = None
+) -> List[Dict[str, Any]]:
+    """Parse rollout results into training data
+    
+    Args:
+        updated_root_nodes: List of root nodes after rollout
+        original_root_nodes: Original root nodes (for root_node_id mapping)
+        
+    Returns:
+        Training data batch
+    """
+    batch_data = []
+    
+    for group_id, updated_root in enumerate(updated_root_nodes):
         # Collect first assistant responses (children of root) and attach propagated rewards
         first_assistant_nodes = [child for child in (updated_root.children or []) if child.role == "assistant"]
         
@@ -228,6 +249,11 @@ def create_training_batch(
             # Old logprobs from rollout time policy (π_old from step 7)
             old_logprobs = first_reply_node.logprobs
             
+            # Get original root node ID if available
+            root_node_id = None
+            if original_root_nodes and group_id < len(original_root_nodes):
+                root_node_id = id(original_root_nodes[group_id])
+            
             batch_data.append({
                 "conversation_history": input_history,
                 "response": first_response,
@@ -235,8 +261,45 @@ def create_training_batch(
                 "group_id": group_id,
                 "old_logprobs": old_logprobs,  # From rollout time policy
                 "node_metadata": first_reply_node.metadata.copy(),
-                "root_node_id": id(root_node),
+                "root_node_id": root_node_id,
             })
+    
+    return batch_data
+
+
+def create_training_batch(
+    rollout: BaseRollout,
+    root_nodes: List[DialogueNode],
+    num_turns: int = 3,
+    responses_per_turn: int = 2,
+    reward_function: Optional[callable] = None,
+    **rollout_kwargs: Any
+) -> List[Dict[str, Any]]:
+    """Create training batch from rollout results (convenience method)
+    
+    Args:
+        rollout: Rollout instance
+        root_nodes: List of root nodes
+        num_turns: Number of dialogue turns
+        responses_per_turn: Number of responses per turn
+        reward_function: Reward calculation function
+        **rollout_kwargs: Additional rollout arguments
+        
+    Returns:
+        Training data batch
+    """
+    # Execute rollout
+    updated_root_nodes = execute_rollout_batch(
+        rollout=rollout,
+        root_nodes=root_nodes,
+        num_turns=num_turns,
+        responses_per_turn=responses_per_turn,
+        reward_function=reward_function,
+        **rollout_kwargs
+    )
+    
+    # Parse rollout data
+    batch_data = parse_rollout_data(updated_root_nodes, root_nodes)
     
     return batch_data
 
