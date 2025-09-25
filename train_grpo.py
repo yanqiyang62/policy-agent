@@ -7,10 +7,9 @@ Integrates rollout, GRPO loss, DeepSpeed and different types of models
 import argparse
 import json
 import os
-import logging
 import sys
 import traceback
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 import datetime
 
 import torch
@@ -24,13 +23,16 @@ from training import GRPOTrainer, setup_deepspeed_config, ConsoleLogger
 from utils.vllm_client import VLLMClient
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     """Parse command line arguments"""
     parser = argparse.ArgumentParser(description="GRPO training script")
 
     # Model arguments
     parser.add_argument(
-        "--policy_model_name", type=str, required=True, help="Policy model name or path"
+        "--policy_model_name", 
+        type=str, 
+        required=True, 
+        help="Policy model name or path"
     )
     parser.add_argument(
         "--reference_model_name",
@@ -54,35 +56,71 @@ def parse_args():
 
     # OpenAI arguments
     parser.add_argument(
-        "--openai_api_key", type=str, default=None, help="OpenAI API key"
+        "--openai_api_key", 
+        type=str, 
+        default=None, 
+        help="OpenAI API key"
     )
     parser.add_argument(
-        "--openai_model", type=str, default="gpt-3.5-turbo", help="OpenAI model name"
+        "--openai_model", 
+        type=str, 
+        default="gpt-3.5-turbo", 
+        help="OpenAI model name"
     )
     parser.add_argument(
-        "--openai_base_url", type=str, default=None, help="OpenAI API base URL"
+        "--openai_base_url", 
+        type=str, 
+        default=None, 
+        help="OpenAI API base URL"
     )
 
     # Training arguments
     parser.add_argument(
-        "--num_epochs", type=int, default=3, help="Number of training epochs"
-    )
-    parser.add_argument("--batch_size", type=int, default=4, help="Batch size")
-    parser.add_argument(
-        "--learning_rate", type=float, default=1e-5, help="Learning rate"
-    )
-    parser.add_argument(
-        "--max_length", type=int, default=512, help="Maximum sequence length"
-    )
-    parser.add_argument("--warmup_steps", type=int, default=100, help="Warmup steps")
-    parser.add_argument(
-        "--kl_coef", type=float, default=0.1, help="KL divergence coefficient"
+        "--num_epochs", 
+        type=int, 
+        default=3, 
+        help="Number of training epochs"
     )
     parser.add_argument(
-        "--clip_coef", type=float, default=0.2, help="PPO clipping coefficient"
+        "--batch_size", 
+        type=int, 
+        default=4, 
+        help="Batch size"
     )
     parser.add_argument(
-        "--do_evaluation", action="store_true", help="Whether to do evaluation"
+        "--learning_rate", 
+        type=float, 
+        default=1e-5, 
+        help="Learning rate"
+    )
+    parser.add_argument(
+        "--max_length", 
+        type=int, 
+        default=512, 
+        help="Maximum sequence length"
+    )
+    parser.add_argument(
+        "--warmup_steps", 
+        type=int, 
+        default=100, 
+        help="Warmup steps"
+    )
+    parser.add_argument(
+        "--kl_coef", 
+        type=float, 
+        default=0.1, 
+        help="KL divergence coefficient"
+    )
+    parser.add_argument(
+        "--clip_coef", 
+        type=float, 
+        default=0.2, 
+        help="PPO clipping coefficient"
+    )
+    parser.add_argument(
+        "--do_evaluation", 
+        action="store_true", 
+        help="Whether to do evaluation"
     )
 
     # Rollout arguments
@@ -94,45 +132,86 @@ def parse_args():
         help="Rollout type",
     )
     parser.add_argument(
-        "--rollout_sampling", action="store_true", help="Whether to use sampling in rollout"
+        "--rollout_sampling", 
+        action="store_true", 
+        help="Whether to use sampling in rollout"
     )
     parser.add_argument(
-        "--num_turns", type=int, default=3, help="Number of dialogue turns per rollout"
+        "--num_turns", 
+        type=int, 
+        default=3, 
+        help="Number of dialogue turns per rollout"
     )
     parser.add_argument(
-        "--responses_per_turn", type=int, default=2, help="Number of responses per turn"
-    )
-    parser.add_argument("--beam_width", type=int, default=3, help="Beam search width")
-    parser.add_argument(
-        "--max_depth", type=int, default=6, help="Maximum dialogue depth"
-    )
-    parser.add_argument(
-        "--return_logprobs", action="store_true", help="Whether to return return_logprobs in rollout"
+        "--responses_per_turn", 
+        type=int, 
+        default=2, 
+        help="Number of responses per turn"
     )
     parser.add_argument(
-        "--max_policy_tokens", type=int, default=512, help="Maximum number of tokens for policy model"
+        "--beam_width", 
+        type=int, 
+        default=3, 
+        help="Beam search width"
     )
     parser.add_argument(
-        "--max_actor_tokens", type=int, default=512, help="Maximum number of tokens for actor model"
+        "--max_depth", 
+        type=int, 
+        default=6, 
+        help="Maximum dialogue depth"
     )
     parser.add_argument(
-        "--rollout_temperature", type=float, default=0.8, help="Temperature for rollout"
+        "--return_logprobs", 
+        action="store_true", 
+        help="Whether to return logprobs in rollout"
     )
     parser.add_argument(
-        "--rollout_top_p", type=float, default=0.99, help="Top-p for rollout"
+        "--max_policy_tokens", 
+        type=int, 
+        default=512, 
+        help="Maximum number of tokens for policy model"
     )
     parser.add_argument(
-        "--rollout_use_vllm", action="store_true", help="Whether to use vllm for rollout"
+        "--max_actor_tokens", 
+        type=int, 
+        default=512, 
+        help="Maximum number of tokens for actor model"
     )
     parser.add_argument(
-        "--rollout_vllm_base_url", type=str, default="http://localhost:51216", help="Base URL for vllm"
+        "--rollout_temperature", 
+        type=float, 
+        default=0.8, 
+        help="Temperature for rollout"
     )
+    parser.add_argument(
+        "--rollout_top_p", 
+        type=float, 
+        default=0.99, 
+        help="Top-p for rollout"
+    )
+    parser.add_argument(
+        "--rollout_use_vllm", 
+        action="store_true", 
+        help="Whether to use vllm for rollout"
+    )
+    parser.add_argument(
+        "--rollout_vllm_base_url", 
+        type=str, 
+        default="http://localhost:51216", 
+        help="Base URL for vllm"
+    )
+
     # DeepSpeed arguments
     parser.add_argument(
-        "--use_deepspeed", action="store_true", help="Whether to use DeepSpeed"
+        "--use_deepspeed", 
+        action="store_true", 
+        help="Whether to use DeepSpeed"
     )
     parser.add_argument(
-        "--deepspeed_config", type=str, default=None, help="DeepSpeed config file path"
+        "--deepspeed_config", 
+        type=str, 
+        default=None, 
+        help="DeepSpeed config file path"
     )
     parser.add_argument(
         "--zero_stage",
@@ -141,8 +220,16 @@ def parse_args():
         choices=[0, 1, 2, 3],
         help="ZeRO optimization stage",
     )
-    parser.add_argument("--fp16", action="store_true", help="Whether to use FP16")
-    parser.add_argument("--bf16", action="store_true", help="Whether to use BF16")
+    parser.add_argument(
+        "--fp16", 
+        action="store_true", 
+        help="Whether to use FP16"
+    )
+    parser.add_argument(
+        "--bf16", 
+        action="store_true", 
+        help="Whether to use BF16"
+    )
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -159,42 +246,79 @@ def parse_args():
         help="Whether to offload parameters to CPU",
     )
     parser.add_argument(
-        "--gradient_accumulation_steps", type=int, default=1, help="Gradient accumulation steps"
+        "--gradient_accumulation_steps", 
+        type=int, 
+        default=1, 
+        help="Gradient accumulation steps"
     )
 
     # Output arguments
     parser.add_argument(
-        "--output_dir", type=str, default="./outputs", help="Output directory"
-    )
-    parser.add_argument("--save_steps", type=int, default=500, help="Save interval")
-    parser.add_argument(
-        "--logging_steps", type=int, default=10, help="Logging interval"
-    )
-    parser.add_argument(
-        "--eval_steps", type=int, default=500, help="Evaluation interval"
+        "--output_dir", 
+        type=str, 
+        default="./outputs", 
+        help="Output directory"
     )
     parser.add_argument(
-        "--log_type", type=str, default="mlflow", help="Log type", choices=["mlflow", "tensorboard"]
+        "--save_steps", 
+        type=int, 
+        default=500, 
+        help="Save interval"
     )
     parser.add_argument(
-        "--log_dir", type=str, default="./logs", help="Log directory"
+        "--logging_steps", 
+        type=int, 
+        default=10, 
+        help="Logging interval"
+    )
+    parser.add_argument(
+        "--eval_steps", 
+        type=int, 
+        default=500, 
+        help="Evaluation interval"
+    )
+    parser.add_argument(
+        "--log_type", 
+        type=str, 
+        default="mlflow", 
+        choices=["mlflow", "tensorboard"],
+        help="Log type"
+    )
+    parser.add_argument(
+        "--log_dir", 
+        type=str, 
+        default="./logs", 
+        help="Log directory"
     )
 
     # MLflow / TensorBoard specific arguments
     parser.add_argument(
-        "--experiment_name", type=str, default="grpo-training", help="MLflow experiment name"
+        "--experiment_name", 
+        type=str, 
+        default="grpo-training", 
+        help="MLflow experiment name"
     )
     parser.add_argument(
-        "--run_name", type=str, default=None, help="MLflow run name (optional)"
+        "--run_name", 
+        type=str, 
+        default=None, 
+        help="MLflow run name (optional)"
     )
     parser.add_argument(
-        "--log_rollout_history", action="store_true", help="Whether to log rollout conversation history"
+        "--log_rollout_history", 
+        action="store_true", 
+        help="Whether to log rollout conversation history"
     )
     parser.add_argument(
-        "--log_reward_details", action="store_true", help="Whether to log detailed reward information"
+        "--log_reward_details", 
+        action="store_true", 
+        help="Whether to log detailed reward information"
     )
     parser.add_argument(
-        "--tensorboard_log_dir", type=str, default=None, help="TensorBoard log directory (if using TensorBoard)"
+        "--tensorboard_log_dir", 
+        type=str, 
+        default=None, 
+        help="TensorBoard log directory (if using TensorBoard)"
     )
 
     # Reward function
@@ -210,6 +334,7 @@ def parse_args():
         default=None,
         help="Python path to reward model function: module:function",
     )
+
     # Scenario configuration (JSONL)
     parser.add_argument(
         "--scenarios_jsonl",
@@ -226,14 +351,27 @@ def parse_args():
 
     # Other arguments
     parser.add_argument(
-        "--use_wandb", action="store_true", help="Whether to use Weights & Biases"
+        "--use_wandb", 
+        action="store_true", 
+        help="Whether to use Weights & Biases"
     )
     parser.add_argument(
-        "--wandb_project", type=str, default="grpo-training", help="W&B project name"
+        "--wandb_project", 
+        type=str, 
+        default="grpo-training", 
+        help="W&B project name"
     )
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
-        "--device", type=str, default="auto", help="Device (auto, cuda, cpu)"
+        "--seed", 
+        type=int, 
+        default=42, 
+        help="Random seed"
+    )
+    parser.add_argument(
+        "--device", 
+        type=str, 
+        default="auto", 
+        help="Device (auto, cuda, cpu)"
     )
     parser.add_argument(
         "--local_rank",
@@ -253,21 +391,27 @@ def parse_args():
         default=1, 
         help="Total number of processes for distributed training"
     )
+
     args = parser.parse_args()
-    # 设置当前进程绑定的 GPU
+    
+    # Set GPU device for current process
     if args.device == "cuda" and args.local_rank != -1:
         torch.cuda.set_device(args.local_rank)
 
-    # 初始化分布式（避免重复 init）
+    # Initialize distributed training (avoid duplicate initialization)
     if torch.distributed.is_available() and not torch.distributed.is_initialized():
         torch.distributed.init_process_group(backend="nccl")
+    
     return args
 
+
 def _import_callable(path: Optional[str]):
+    """Import a callable function from a module path."""
     if not path:
         return None
     if ":" not in path:
         raise ValueError("Callable path must be in 'module:function' format")
+    
     module_name, func_name = path.split(":", 1)
     import importlib
 
@@ -280,10 +424,8 @@ def _import_callable(path: Optional[str]):
     return fn
 
 
-
-
 def setup_device(device: str) -> torch.device:
-    """Setup device"""
+    """Setup device for training."""
     if device == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -297,8 +439,8 @@ def load_policy_model(
     use_bf16: bool = False,
     max_tokens: int = 512,
     console_logger: Optional[ConsoleLogger] = None,
-) -> tuple:
-    """Load policy model"""
+) -> Tuple[OnlineModel, Any]:
+    """Load policy model and tokenizer."""
     if console_logger:
         console_logger.info(f"Loading policy model: {model_name}")
     else:
@@ -315,7 +457,7 @@ def load_policy_model(
     model_kwargs = {
         "trust_remote_code": True,
         "torch_dtype": torch.bfloat16 if use_bf16 else torch.float16 if use_fp16 else torch.float32,
-        "use_cache":False
+        "use_cache": False
     }
     
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
@@ -343,9 +485,8 @@ def create_actor_model(
     max_tokens: int = 512,
     console_logger: Optional[ConsoleLogger] = None,
     **kwargs,
-):
-    """Create Actor model"""
-
+) -> Any:
+    """Create Actor model based on specified type."""
     if actor_type == "same_as_policy":
         return policy_model
 
@@ -357,6 +498,7 @@ def create_actor_model(
             console_logger.info(f"Creating inference Actor model: {actor_model_name}")
         else:
             print(f"Creating inference Actor model: {actor_model_name}")
+        
         actor_model = InferenceModel(
             name="actor_inference",
             model=actor_model_name,
@@ -371,6 +513,7 @@ def create_actor_model(
             console_logger.info(f"Creating OpenAI Actor model: {openai_model}")
         else:
             print(f"Creating OpenAI Actor model: {openai_model}")
+        
         api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise ValueError("OPENAI_API_KEY not set, please set OPENAI_API_KEY or --openai_api_key")
@@ -388,6 +531,7 @@ def create_actor_model(
     else:
         raise ValueError(f"Unsupported actor model type: {actor_type}")
 
+
 def create_vllm_model(
     model_name: str,
     tokenizer: Any,
@@ -397,8 +541,8 @@ def create_vllm_model(
     use_bf16: bool = False,
     max_tokens: int = 512,
     console_logger: Optional[ConsoleLogger] = None,
-) -> tuple:
-    """Create VLLM model"""
+) -> VLLMModel:
+    """Create VLLM model for rollout."""
     if not vllm_client:
         raise ValueError("vllm_client is required")
 
@@ -426,9 +570,8 @@ def create_rollout(
     rollout_top_p: float = 0.99,
     use_actor_for_assistant: bool = False,
     **kwargs,
-):
-    """Create Rollout instance"""
-
+) -> BeamSearchRollout:
+    """Create Rollout instance."""
     # Create termination conditions
     max_depth_condition = MaxDepthTermination(max_depth=max_depth)
 
@@ -467,18 +610,20 @@ def create_rollout(
         )
     else:
         raise ValueError(
-            f"sorry, we only support beam_search rollout type now: {rollout_type}"
+            f"Unsupported rollout type: {rollout_type}. Only 'beam_search' is supported."
         )
 
     return rollout
 
 
 def create_training_data(args) -> List[DialogueNode]:
-    """Create training data strictly from JSONL scenarios (no fallbacks)."""
+    """Create training data strictly from JSONL scenarios."""
     loader = ScenarioConfigLoader(args.scenarios_jsonl)
     scenarios = loader.all()
+    
     if args.scenario_filter:
         scenarios = [s for s in scenarios if s.scenario_id == args.scenario_filter]
+    
     if not scenarios:
         raise ValueError(
             "No scenarios loaded. Ensure scenarios_jsonl exists and optional scenario_filter matches."
@@ -490,6 +635,7 @@ def create_training_data(args) -> List[DialogueNode]:
             raise ValueError(
                 f"Scenario '{sc.scenario_id}' must provide at least one trigger_utterances entry."
             )
+        
         start_user = sc.trigger_utterances[0]
         dual_msgs = sc.to_dual_persona_system_messages()
         root = DialogueNode(
@@ -503,6 +649,7 @@ def create_training_data(args) -> List[DialogueNode]:
             },
         )
         root_nodes.append(root)
+    
     return root_nodes
 
 
@@ -527,45 +674,27 @@ def split_data_for_distributed(data: List, world_size: int, rank: int) -> List:
     return data[start_idx:end_idx]
 
 
-def main():
-    """Main function"""
-    args = parse_args()
-
-    # Setup device
-    device = setup_device(args.device)
-    
-    # Get distributed info
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    # deepspeed automatically sets local_rank
-    rank = args.local_rank
-    torch.cuda.set_device(args.local_rank)
-    
-    # Initialize unified console logger
-    console_logger = ConsoleLogger("GRPO", rank=rank)
-    console_logger.info(f"Using device: {device}")
-    console_logger.info(f"Distributed training: world_size={world_size}, rank={rank}")
-
-    # output_dir task id version augmentations by datatime
+def setup_output_directory(args: argparse.Namespace) -> str:
+    """Setup output directory with timestamp."""
     output_dir = args.output_dir
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = os.path.join(output_dir, f"v_{timestamp}")
     args.output_dir = output_dir
+    return output_dir
 
-    # Create output directory (only on rank 0)
-    if rank == 0:
-        os.makedirs(args.output_dir, exist_ok=True)
-        with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
-            json.dump(vars(args), f, indent=2)
 
+def setup_models_and_rollout(args: argparse.Namespace, device: torch.device, 
+                            console_logger: ConsoleLogger, rank: int) -> Tuple:
+    """Setup all models and rollout components."""
     # Load policy model
     policy_model, tokenizer = load_policy_model(
-                                args.policy_model_name, 
-                                device, 
-                                args.fp16, 
-                                args.bf16, 
-                                args.max_policy_tokens,
-                                console_logger,
-                            )
+        args.policy_model_name, 
+        device, 
+        args.fp16, 
+        args.bf16, 
+        args.max_policy_tokens,
+        console_logger,
+    )
 
     # Create reference model (if specified)
     reference_model = None
@@ -595,8 +724,8 @@ def main():
     )
 
     rollout_model = policy_model
-
     vllm_client = None
+
     if args.rollout_use_vllm:
         if rank == 0:
             vllm_client = VLLMClient(
@@ -615,7 +744,6 @@ def main():
                 max_tokens=args.max_policy_tokens,
                 console_logger=console_logger,
             )
-            
         else:
             rollout_model = None
 
@@ -629,10 +757,13 @@ def main():
             args.beam_width,
             args.max_depth,
             args.rollout_sampling,
-            use_actor_for_assistant=(args.use_deepspeed and args.zero_stage == 3)
         )
 
-    # DeepSpeed configuration
+    return policy_model, tokenizer, reference_model, actor_model, rollout, vllm_client
+
+
+def setup_deepspeed_configuration(args: argparse.Namespace) -> Optional[dict]:
+    """Setup DeepSpeed configuration."""
     deepspeed_config = None
     if args.use_deepspeed:
         if args.deepspeed_config and os.path.exists(args.deepspeed_config):
@@ -651,6 +782,69 @@ def main():
                 offload_param=args.offload_param,
                 save_config_path=os.path.join(args.output_dir, "deepspeed_config.json"),
             )
+    return deepspeed_config
+
+
+def prepare_training_data(args: argparse.Namespace, world_size: int, rank: int) -> Tuple[List[DialogueNode], List[DialogueNode]]:
+    """Prepare training and evaluation data for distributed training."""
+    # Create training data
+    train_root_nodes = create_training_data(args)
+
+    # Split data for evaluation if needed
+    if args.do_evaluation:
+        if rank == 0:
+            # Only rank 0 process performs train/validation data split
+            split_idx = int(len(train_root_nodes) * 0.8)
+            eval_root_nodes = train_root_nodes[split_idx:]
+            train_root_nodes = train_root_nodes[:split_idx]
+        else:
+            # Other processes use small amount of data as validation set
+            eval_root_nodes = train_root_nodes[:min(2, len(train_root_nodes))] if len(train_root_nodes) > 0 else []
+    else:
+        # If evaluation is not needed, all processes use all data as training data
+        eval_root_nodes = []
+
+    # Distribute data across multiple GPUs
+    train_root_nodes = split_data_for_distributed(train_root_nodes, world_size, rank)
+    if args.do_evaluation:
+        eval_root_nodes = split_data_for_distributed(eval_root_nodes, world_size, rank)
+
+    return train_root_nodes, eval_root_nodes
+
+
+def main():
+    """Main function for GRPO training."""
+    args = parse_args()
+
+    # Setup device
+    device = setup_device(args.device)
+    
+    # Get distributed info
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    rank = args.local_rank
+    torch.cuda.set_device(args.local_rank)
+    
+    # Initialize unified console logger
+    console_logger = ConsoleLogger("GRPO", rank=rank)
+    console_logger.info(f"Using device: {device}")
+    console_logger.info(f"Distributed training: world_size={world_size}, rank={rank}")
+
+    # Setup output directory
+    output_dir = setup_output_directory(args)
+
+    # Create output directory (only on rank 0)
+    if rank == 0:
+        os.makedirs(args.output_dir, exist_ok=True)
+        with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
+            json.dump(vars(args), f, indent=2)
+
+    # Setup models and rollout
+    policy_model, tokenizer, reference_model, actor_model, rollout, vllm_client = setup_models_and_rollout(
+        args, device, console_logger, rank
+    )
+
+    # Setup DeepSpeed configuration
+    deepspeed_config = setup_deepspeed_configuration(args)
 
     # Import UDF and reward model functions if provided
     reward_udf = _import_callable(args.reward_udf)
@@ -673,7 +867,7 @@ def main():
         gradient_checkpointing=args.gradient_checkpointing,
         rank=rank,
         world_size=world_size,
-        console_logger=console_logger,  # Pass the unified logger
+        console_logger=console_logger,
         experiment_name=args.experiment_name,
         run_name=args.run_name,
         log_rollout_history=args.log_rollout_history,
@@ -684,24 +878,11 @@ def main():
         vllm_client=vllm_client,
     )
 
-    # Create training data
+    # Prepare training data
     if rank == 0:
         console_logger.info("Creating training data...")
-    train_root_nodes = create_training_data(args)
-
-    # 根据 do_evaluation 参数决定是否分割验证数据
-    if args.do_evaluation:
-        if rank == 0:
-            # 只在 rank 0 进程进行训练/验证数据分割
-            split_idx = int(len(train_root_nodes) * 0.8)
-            eval_root_nodes = train_root_nodes[split_idx:]
-            train_root_nodes = train_root_nodes[:split_idx]
-        else:
-            # 其他进程使用少量数据作为验证集
-            eval_root_nodes = train_root_nodes[:min(2, len(train_root_nodes))] if len(train_root_nodes) > 0 else []
-    else:
-        # 如果不需要评估，所有进程都使用全部数据作为训练数据
-        eval_root_nodes = []
+    
+    train_root_nodes, eval_root_nodes = prepare_training_data(args, world_size, rank)
 
     if rank == 0:
         console_logger.info(f"Training samples: {len(train_root_nodes)}")
@@ -732,6 +913,9 @@ def main():
             vllm_client.close_communicator()
         traceback.print_exc()
         sys.exit(1)
+    finally:
+        if vllm_client:
+            vllm_client.close_communicator()
 
     # Save training results (only on rank 0)
     if rank == 0:

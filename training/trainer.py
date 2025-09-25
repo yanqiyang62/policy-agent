@@ -590,6 +590,39 @@ class GRPOTrainer:
         # Flatten the gathered lists into a single list
         return [item for lst in gathered_lists for item in lst if lst is not None]
 
+    def _scatter_dialogue_nodes(self, all_processed_nodes: List[DialogueNode], src_rank: int, local_batch_sizes: List[int]) -> List[DialogueNode]:
+        """Scatters DialogueNode objects from src_rank to all ranks based on batch sizes.
+        
+        Args:
+            all_processed_nodes: All processed DialogueNode objects on src_rank
+            src_rank: Source rank to scatter from
+            local_batch_sizes: List of batch sizes for each rank
+            
+        Returns:
+            Scattered DialogueNode objects for current rank
+        """
+        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+            return all_processed_nodes
+
+        world_size = torch.distributed.get_world_size()
+        
+        if self.rank == src_rank:
+            # Split the processed nodes according to each rank's batch size
+            scattered_lists = []
+            start_idx = 0
+            for i, batch_size in enumerate(local_batch_sizes):
+                end_idx = start_idx + batch_size
+                scattered_lists.append(all_processed_nodes[start_idx:end_idx])
+                start_idx = end_idx
+        else:
+            scattered_lists = [None for _ in range(world_size)]
+
+        # Scatter the data
+        local_nodes = [None]
+        torch.distributed.scatter_object_list(local_nodes, scattered_lists, src=src_rank)
+        
+        return local_nodes[0] if local_nodes[0] is not None else []
+
     def train(
         self,
         train_root_nodes: List[DialogueNode],
@@ -729,6 +762,13 @@ class GRPOTrainer:
             "reward_history": self.reward_history,
         }
 
+    def _fix_param_name_to_vllm(self, name, extra_prefixes: Optional[list[str]] = None):
+        extra_prefixes = extra_prefixes or []
+        prefixes = ["_checkpoint_wrapped_module."] + extra_prefixes
+        for prefix in prefixes:
+            name = name.replace(prefix, "")
+        return name
+
     def _train_epoch(
         self,
         train_root_nodes: List[DialogueNode],
@@ -769,35 +809,58 @@ class GRPOTrainer:
             if self.rollout_use_vllm:
                 leader_rank = 0
 
-                # Gather full params on rank 0 so rollout can run there without ZeRO collectives
-                # with deepspeed.zero.GatheredParameters(params, modifier_rank=leader_rank):
-                # params = list(self.policy_model.model.parameters())
-                # TODO： adapt zero 3
-
                 # Gather each rank's local batch_root_nodes to the leader
                 combined_root_nodes = batch_root_nodes
+                local_batch_sizes = [len(batch_root_nodes)]  # Track batch sizes for each rank
+                
                 if torch.distributed.is_available() and torch.distributed.is_initialized():
                     world_size = max(1, self.world_size)
                     gathered_lists = [None for _ in range(world_size)]
                     torch.distributed.all_gather_object(gathered_lists, batch_root_nodes)
+                    
+                    # Gather batch sizes from all ranks
+                    batch_sizes_list = [None for _ in range(world_size)]
+                    torch.distributed.all_gather_object(batch_sizes_list, [len(batch_root_nodes)])
+                    
                     if self.rank == leader_rank:
                         combined_root_nodes = []
-                        for lst in gathered_lists:
+                        local_batch_sizes = []
+                        for i, (lst, batch_size_val) in enumerate(zip(gathered_lists, batch_sizes_list)):
                             if lst: 
                                 combined_root_nodes.extend(lst)
+
+                            local_batch_sizes.append(batch_size_val[0] if batch_size_val and len(batch_size_val) > 0 else 0)
                     else:
                         combined_root_nodes = []
+                        local_batch_sizes = []
                 else:
                     combined_root_nodes = batch_root_nodes if self.rank == leader_rank else []
+                    local_batch_sizes = [len(batch_root_nodes)]
 
 
-                if self.rank == leader_rank:                
-                    # !!Only leader rank updates model parameters to vllm  and do rollout
-                    # Update model parameters to vllm on rank leader_rank
-                    self.rollout.policy_model.update_model_parameters(self.policy_model.model)
-                    self.rollout.policy_model.reset_prefix_cache()
-                    self.console_logger.info("Updated model parameters to vllm")
-                    
+                # Update model parameters to vllm on rank leader_rank
+                # !!Only leader rank updates model parameters to vllm  and do rollout
+                zero_stage = self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)
+                if zero_stage == 3: # zero 3
+                    import deepspeed
+                    gather_if_zero3 = deepspeed.zero.GatheredParameters
+                    for name, param in self.policy_model.model.named_parameters():
+                        name = self._fix_param_name_to_vllm(name)
+                        with gather_if_zero3([param]):
+                            if self.rank == leader_rank:
+                                self.rollout.policy_model.update_named_parameter(name, param.data)
+                    if self.rank == leader_rank:
+                        self.rollout.policy_model.reset_prefix_cache()
+                        self.console_logger.info("zero 3: Updated model parameters to vllm")
+                else:
+                    if self.rank == leader_rank:
+                        self.rollout.policy_model.update_model_parameters(self.policy_model.model)
+                        self.rollout.policy_model.reset_prefix_cache()
+                        self.console_logger.info("Updated model parameters to vllm")                
+                                  
+
+                # rollout
+                if self.rank == leader_rank:
                     # Execute rollout on all combined root nodes
                     updated_root_nodes = execute_rollout_batch(
                         rollout=self.rollout,
@@ -808,7 +871,7 @@ class GRPOTrainer:
                         **kwargs,
                     )
                     
-                    # Store the processed root nodes for broadcasting
+                    # Store the processed root nodes for scattering
                     processed_root_nodes = updated_root_nodes
                 else:
                     processed_root_nodes = []
@@ -816,20 +879,11 @@ class GRPOTrainer:
                 # wait for all ranks to finish rollout
                 torch.distributed.barrier()
                 
-                # Broadcast processed root nodes from leader to all ranks
-                processed_root_nodes = self._broadcast_dialogue_nodes(processed_root_nodes, src_rank=leader_rank)
-                
-                # Each rank extracts its own portion of root nodes
-                if self.rank != leader_rank:
-                    # Calculate which portion belongs to this rank
-                    local_batch_size = len(batch_root_nodes)
-                    start_idx = self.rank * local_batch_size
-                    end_idx = start_idx + local_batch_size
-                    local_updated_root_nodes = processed_root_nodes[start_idx:end_idx]
-                else:
-                    # Leader rank gets its original portion
-                    local_updated_root_nodes = processed_root_nodes[:len(batch_root_nodes)]
-                
+                # Scatter processed root nodes from leader to all ranks
+                local_updated_root_nodes = self._scatter_dialogue_nodes(
+                    processed_root_nodes, src_rank=leader_rank, local_batch_sizes=local_batch_sizes
+                )
+
                 # Each rank parses its own rollout data
                 batch_data = parse_rollout_data(local_updated_root_nodes, batch_root_nodes)
             
