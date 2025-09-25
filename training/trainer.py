@@ -769,6 +769,14 @@ class GRPOTrainer:
             name = name.replace(prefix, "")
         return name
 
+    def sync_empty_cache(self):
+        import torch.distributed as dist
+        import deepspeed
+        if dist.is_initialized():
+            dist.barrier()
+        deepspeed.get_accelerator().empty_cache()
+        if dist.is_initialized():
+            dist.barrier()
     def _train_epoch(
         self,
         train_root_nodes: List[DialogueNode],
@@ -991,15 +999,17 @@ class GRPOTrainer:
                     clip_coef=clip_coef,
                 )
 
-    
                 loss = loss_outputs["loss"]
 
                 # Backward pass
                 self.policy_model.backward(loss)
-
+                torch.cuda.reset_peak_memory_stats()
                 # Update parameters
                 self.policy_model.step()
-                
+                print(torch.cuda.max_memory_allocated()/1e6, "MB")
+                self.console_logger.info(f"max memory allocated: {torch.cuda.max_memory_allocated()/1e6} MB")
+
+
             # Record metrics
             epoch_losses.append(loss.item())
             epoch_policy_losses.append(loss_outputs["policy_loss"].item())

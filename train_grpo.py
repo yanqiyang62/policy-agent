@@ -251,6 +251,11 @@ def parse_args() -> argparse.Namespace:
         default=1, 
         help="Gradient accumulation steps"
     )
+    parser.add_argument(
+        "--use_fp32_loss", 
+        action="store_true", 
+        help="Whether to use FP32 precision for loss calculation"
+    )
 
     # Output arguments
     parser.add_argument(
@@ -432,12 +437,72 @@ def setup_device(device: str) -> torch.device:
         return torch.device(device)
 
 
+def causal_lm_model_to_fp32_loss(model):
+    """ Convert CausalLM model to calculate loss in fp32 """
+    import torch
+
+    def causal_lm_forward(
+        input_ids=None,
+        past_key_values=None,
+        attention_mask=None,
+        head_mask=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        output_attentions=None,
+        output_hidden_states=None,
+        return_dict=None,
+        **deprecated_arguments,
+    ):
+        kwargs = dict() if model.config.model_type == "llama" else dict(
+            head_mask=head_mask)
+        output = model.__original_forward__(
+            input_ids=input_ids,
+            past_key_values=past_key_values,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            labels=None,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+            **kwargs)
+
+        return_dict = isinstance(output, dict)
+        lm_logits = output.logits if return_dict else output[0]
+        loss = None
+        if labels is not None:
+            # move labels to correct device to enable model parallelism
+            labels = labels.to(lm_logits.device)
+            # Shift so that tokens < n predict n
+            shift_logits = lm_logits[..., :-1, :].float().contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            batch_size, seq_length, vocab_size = shift_logits.shape
+            # Flatten the tokens
+            loss_fct = torch.nn.CrossEntropyLoss()
+            loss = loss_fct(
+                shift_logits.view(batch_size * seq_length, vocab_size),
+                shift_labels.view(batch_size * seq_length))
+
+        if not return_dict:
+            # re-pack output with fp32 loss
+            return ((loss, ) + output) if loss is not None else output
+
+        output.loss = loss
+        print(f"fp32 loss got")
+        return output
+
+    model.__original_forward__ = model.forward
+    model.forward = causal_lm_forward
+
+
 def load_policy_model(
     model_name: str,
     device: torch.device,
     use_fp16: bool = False,
     use_bf16: bool = False,
     max_tokens: int = 512,
+    use_fp32_loss: bool = False,  # 添加新参数
     console_logger: Optional[ConsoleLogger] = None,
 ) -> Tuple[OnlineModel, Any]:
     """Load policy model and tokenizer."""
@@ -461,6 +526,14 @@ def load_policy_model(
     }
     
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
+
+    # Apply fp32 loss calculation if requested
+    if use_fp32_loss:
+        causal_lm_model_to_fp32_loss(model)
+        if console_logger:
+            console_logger.info("Applied FP32 loss calculation to model")
+        else:
+            print("Applied FP32 loss calculation to model")
 
     # Create OnlineModel
     online_model = OnlineModel(
@@ -693,6 +766,7 @@ def setup_models_and_rollout(args: argparse.Namespace, device: torch.device,
         args.fp16, 
         args.bf16, 
         args.max_policy_tokens,
+        args.use_fp32_loss,  # 添加新参数
         console_logger,
     )
 
@@ -706,6 +780,7 @@ def setup_models_and_rollout(args: argparse.Namespace, device: torch.device,
             args.fp16, 
             args.bf16, 
             args.max_policy_tokens,
+            args.use_fp32_loss,  # 添加新参数
             console_logger,
         )
         reference_model.eval()  # Reference model always in evaluation mode
@@ -782,6 +857,8 @@ def setup_deepspeed_configuration(args: argparse.Namespace) -> Optional[dict]:
                 offload_param=args.offload_param,
                 save_config_path=os.path.join(args.output_dir, "deepspeed_config.json"),
             )
+        if 'train_micro_batch_size_per_gpu' in deepspeed_config:
+            deepspeed_config['train_micro_batch_size_per_gpu'] = args.batch_size
     return deepspeed_config
 
 
@@ -837,7 +914,6 @@ def main():
         os.makedirs(args.output_dir, exist_ok=True)
         with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
             json.dump(vars(args), f, indent=2)
-
     # Setup models and rollout
     policy_model, tokenizer, reference_model, actor_model, rollout, vllm_client = setup_models_and_rollout(
         args, device, console_logger, rank
@@ -894,6 +970,9 @@ def main():
     # Start training
     console_logger.info("\nStarting GRPO training...")
 
+
+
+
     try:
         training_results = trainer.train(
             train_root_nodes=train_root_nodes,
@@ -916,6 +995,14 @@ def main():
     finally:
         if vllm_client:
             vllm_client.close_communicator()
+
+    # timestamp = datetime.datetime.now().strftime('%Y_%m_%d_%H_%M_%S')
+    # file_name = f"visual_mem_{timestamp}.pickle"
+    # # save record:
+    # torch.cuda.memory._dump_snapshot(file_name)
+
+    # # Stop recording memory snapshot history:
+    # torch.cuda.memory._record_memory_history(enabled=None)
 
     # Save training results (only on rank 0)
     if rank == 0:
