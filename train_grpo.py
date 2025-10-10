@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Complete GRPO training script
-Integrates rollout, GRPO loss, DeepSpeed and different types of models
+Integrates rollout, GRPO loss, DeepSpeed, FSDP and different types of models
 """
 
 import argparse
@@ -20,6 +20,7 @@ from models.vllm_model import VLLMModel
 from rollouts import BeamSearchRollout, DialogueNode, ScenarioConfigLoader
 from rollouts.base import MaxDepthTermination, RuleBasedTermination
 from training import GRPOTrainer, setup_deepspeed_config, ConsoleLogger
+from training.trainer_fsdp import GRPOTrainerFSDP
 from utils.vllm_client import VLLMClient
 
 
@@ -201,6 +202,15 @@ def parse_args() -> argparse.Namespace:
         help="Base URL for vllm"
     )
 
+    # Trainer type selection
+    parser.add_argument(
+        "--trainer_type",
+        type=str,
+        default="deepspeed",
+        choices=["deepspeed", "fsdp"],
+        help="Trainer type: deepspeed or fsdp",
+    )
+
     # DeepSpeed arguments
     parser.add_argument(
         "--use_deepspeed", 
@@ -236,7 +246,7 @@ def parse_args() -> argparse.Namespace:
         help="Whether to use gradient checkpointing",
     )
     parser.add_argument(
-        "--offload_optimizer",
+        "--offload_optimizer", 
         action="store_true",
         help="Whether to offload optimizer to CPU",
     )
@@ -244,6 +254,16 @@ def parse_args() -> argparse.Namespace:
         "--offload_param",
         action="store_true",
         help="Whether to offload parameters to CPU",
+    )
+    parser.add_argument(
+        "--ds_cpu_offload",
+        action="store_true",
+        help="Enable CPU offload for both optimizer and parameters (DeepSpeed ZeRO)",
+    )
+    parser.add_argument(
+        "--disable_ds_cpu_offload",
+        action="store_true",
+        help="Disable DeepSpeed CPU offload for optimizer and parameters (override config)",
     )
     parser.add_argument(
         "--gradient_accumulation_steps", 
@@ -255,6 +275,46 @@ def parse_args() -> argparse.Namespace:
         "--use_fp32_loss", 
         action="store_true", 
         help="Whether to use FP32 precision for loss calculation"
+    )
+
+    # FSDP arguments
+    parser.add_argument(
+        "--fsdp_config",
+        type=str,
+        default=None,
+        help="FSDP config file path (JSON format)",
+    )
+    parser.add_argument(
+        "--sharding_strategy",
+        type=str,
+        default="FULL_SHARD",
+        choices=["FULL_SHARD", "SHARD_GRAD_OP", "NO_SHARD"],
+        help="FSDP sharding strategy",
+    )
+    parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        default=None,
+        choices=[None, "fp16", "bf16"],
+        help="FSDP mixed precision policy",
+    )
+    parser.add_argument(
+        "--cpu_offload",
+        action="store_true",
+        help="Whether to offload parameters to CPU in FSDP",
+    )
+    parser.add_argument(
+        "--weight_decay",
+        type=float,
+        default=0.01,
+        help="Weight decay for optimizer",
+    )
+    parser.add_argument(
+        "--lr_scheduler_type",
+        type=str,
+        default="linear",
+        choices=["linear", "cosine"],
+        help="Learning rate scheduler type",
     )
 
     # Output arguments
@@ -406,6 +466,15 @@ def parse_args() -> argparse.Namespace:
     # Initialize distributed training (avoid duplicate initialization)
     if torch.distributed.is_available() and not torch.distributed.is_initialized():
         torch.distributed.init_process_group(backend="nccl")
+
+    # Normalize DeepSpeed CPU offload switches
+    # Priority: --disable_ds_cpu_offload > --ds_cpu_offload > individual flags
+    if args.disable_ds_cpu_offload:
+        args.offload_optimizer = False
+        args.offload_param = False
+    elif args.ds_cpu_offload:
+        args.offload_optimizer = True
+        args.offload_param = True
     
     return args
 
@@ -489,7 +558,6 @@ def causal_lm_model_to_fp32_loss(model):
             return ((loss, ) + output) if loss is not None else output
 
         output.loss = loss
-        print(f"fp32 loss got")
         return output
 
     model.__original_forward__ = model.forward
@@ -522,7 +590,8 @@ def load_policy_model(
     model_kwargs = {
         "trust_remote_code": True,
         "torch_dtype": torch.bfloat16 if use_bf16 else torch.float16 if use_fp16 else torch.float32,
-        "use_cache": False
+        "use_cache": False,
+        "attn_implementation": "flash_attention_2"
     }
     
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
@@ -857,9 +926,51 @@ def setup_deepspeed_configuration(args: argparse.Namespace) -> Optional[dict]:
                 offload_param=args.offload_param,
                 save_config_path=os.path.join(args.output_dir, "deepspeed_config.json"),
             )
-        if 'train_micro_batch_size_per_gpu' in deepspeed_config:
+        if 'train_micro_batch_size_per_gpu' not in deepspeed_config:
             deepspeed_config['train_micro_batch_size_per_gpu'] = args.batch_size
-    return deepspeed_config
+
+        # Final CLI override for DeepSpeed CPU offload to cover both config-file and generated config
+        # import ipdb
+        # ipdb.set_trace()
+        # zero_cfg = deepspeed_config.get("zero_optimization", {})
+        # if args.disable_ds_cpu_offload:
+        #     zero_cfg.pop("offload_optimizer", None)
+        #     zero_cfg.pop("offload_param", None)
+        # else:
+        #     if args.ds_cpu_offload or args.offload_optimizer:
+        #         zero_cfg["offload_optimizer"] = {"device": "cpu", "pin_memory": True}
+        #     if args.ds_cpu_offload or args.offload_param:
+        #         zero_cfg["offload_param"] = {"device": "cpu", "pin_memory": True}
+        # deepspeed_config["zero_optimization"] = zero_cfg
+        return deepspeed_config
+
+
+def setup_fsdp_configuration(args: argparse.Namespace) -> dict:
+    """Setup FSDP configuration."""
+    fsdp_config = {}
+    
+    # Load from file if provided
+    if args.fsdp_config and os.path.exists(args.fsdp_config):
+        with open(args.fsdp_config, "r") as f:
+            fsdp_config = json.load(f)
+    else:
+        # Create default FSDP config from command line arguments
+        from torch.distributed.fsdp import ShardingStrategy
+        
+        # Map string to ShardingStrategy enum
+        sharding_strategy_map = {
+            "FULL_SHARD": ShardingStrategy.FULL_SHARD,
+            "SHARD_GRAD_OP": ShardingStrategy.SHARD_GRAD_OP,
+            "NO_SHARD": ShardingStrategy.NO_SHARD,
+        }
+        
+        fsdp_config = {
+            "sharding_strategy": sharding_strategy_map.get(args.sharding_strategy, ShardingStrategy.FULL_SHARD),
+            "mixed_precision": args.mixed_precision,
+            "cpu_offload": args.cpu_offload,
+        }
+    
+    return fsdp_config
 
 
 def prepare_training_data(args: argparse.Namespace, world_size: int, rank: int) -> Tuple[List[DialogueNode], List[DialogueNode]]:
@@ -889,6 +1000,83 @@ def prepare_training_data(args: argparse.Namespace, world_size: int, rank: int) 
     return train_root_nodes, eval_root_nodes
 
 
+def create_trainer(args: argparse.Namespace, policy_model, rollout, reward_udf, tokenizer, 
+                  reference_model, reward_model_fn, output_dir, rank, world_size, 
+                  console_logger, vllm_client):
+    """Create the appropriate trainer based on trainer_type."""
+    
+    if args.trainer_type == "fsdp":
+        # Setup FSDP configuration
+        fsdp_config = setup_fsdp_configuration(args)
+        
+        # Create FSDP trainer
+        trainer = GRPOTrainerFSDP(
+            policy_model=policy_model,
+            rollout=rollout,
+            reward_function=reward_udf,
+            tokenizer=tokenizer,
+            reference_model=reference_model,
+            reward_model_fn=reward_model_fn,
+            fsdp_config=fsdp_config,
+            output_dir=output_dir,
+            logging_steps=args.logging_steps,
+            save_steps=args.save_steps,
+            eval_steps=args.eval_steps,
+            max_length=args.max_length,
+            gradient_checkpointing=args.gradient_checkpointing,
+            rank=rank,
+            world_size=world_size,
+            console_logger=console_logger,
+            experiment_name=args.experiment_name,
+            run_name=args.run_name,
+            log_rollout_history=args.log_rollout_history,
+            log_reward_details=args.log_reward_details,
+            logger_type=args.log_type,
+            tensorboard_log_dir=args.tensorboard_log_dir,
+            rollout_use_vllm=args.rollout_use_vllm,
+            vllm_client=vllm_client,
+            # FSDP-specific parameters
+            learning_rate=args.learning_rate,
+            warmup_steps=args.warmup_steps,
+            weight_decay=args.weight_decay,
+            lr_scheduler_type=args.lr_scheduler_type,
+        )
+        
+    else:  # deepspeed
+        # Setup DeepSpeed configuration
+        deepspeed_config = setup_deepspeed_configuration(args)
+        
+        # Create DeepSpeed trainer
+        trainer = GRPOTrainer(
+            policy_model=policy_model,
+            rollout=rollout,
+            reward_function=reward_udf,
+            tokenizer=tokenizer,
+            reference_model=reference_model,
+            reward_model_fn=reward_model_fn,
+            deepspeed_config=deepspeed_config,
+            output_dir=output_dir,
+            logging_steps=args.logging_steps,
+            save_steps=args.save_steps,
+            eval_steps=args.eval_steps,
+            max_length=args.max_length,
+            gradient_checkpointing=args.gradient_checkpointing,
+            rank=rank,
+            world_size=world_size,
+            console_logger=console_logger,
+            experiment_name=args.experiment_name,
+            run_name=args.run_name,
+            log_rollout_history=args.log_rollout_history,
+            log_reward_details=args.log_reward_details,
+            logger_type=args.log_type,
+            tensorboard_log_dir=args.tensorboard_log_dir,
+            rollout_use_vllm=args.rollout_use_vllm,
+            vllm_client=vllm_client,
+        )
+    
+    return trainer
+
+
 def main():
     """Main function for GRPO training."""
     args = parse_args()
@@ -905,6 +1093,7 @@ def main():
     console_logger = ConsoleLogger("GRPO", rank=rank)
     console_logger.info(f"Using device: {device}")
     console_logger.info(f"Distributed training: world_size={world_size}, rank={rank}")
+    console_logger.info(f"Trainer type: {args.trainer_type}")
 
     # Setup output directory
     output_dir = setup_output_directory(args)
@@ -914,44 +1103,21 @@ def main():
         os.makedirs(args.output_dir, exist_ok=True)
         with open(os.path.join(args.output_dir, "training_args.json"), "w") as f:
             json.dump(vars(args), f, indent=2)
+    
     # Setup models and rollout
     policy_model, tokenizer, reference_model, actor_model, rollout, vllm_client = setup_models_and_rollout(
         args, device, console_logger, rank
     )
-
-    # Setup DeepSpeed configuration
-    deepspeed_config = setup_deepspeed_configuration(args)
 
     # Import UDF and reward model functions if provided
     reward_udf = _import_callable(args.reward_udf)
     reward_model_fn = _import_callable(args.reward_model_fn)
 
     # Create Trainer with the unified console logger
-    trainer = GRPOTrainer(
-        policy_model=policy_model,
-        rollout=rollout,
-        reward_function=reward_udf,
-        tokenizer=tokenizer,
-        reference_model=reference_model,
-        reward_model_fn=reward_model_fn,
-        deepspeed_config=deepspeed_config,
-        output_dir=args.output_dir,
-        logging_steps=args.logging_steps,
-        save_steps=args.save_steps,
-        eval_steps=args.eval_steps,
-        max_length=args.max_length,
-        gradient_checkpointing=args.gradient_checkpointing,
-        rank=rank,
-        world_size=world_size,
-        console_logger=console_logger,
-        experiment_name=args.experiment_name,
-        run_name=args.run_name,
-        log_rollout_history=args.log_rollout_history,
-        log_reward_details=args.log_reward_details,
-        logger_type=args.log_type,
-        tensorboard_log_dir=args.tensorboard_log_dir,
-        rollout_use_vllm=args.rollout_use_vllm,
-        vllm_client=vllm_client,
+    trainer = create_trainer(
+        args, policy_model, rollout, reward_udf, tokenizer, 
+        reference_model, reward_model_fn, args.output_dir, rank, world_size, 
+        console_logger, vllm_client
     )
 
     # Prepare training data
@@ -969,9 +1135,6 @@ def main():
 
     # Start training
     console_logger.info("\nStarting GRPO training...")
-
-
-
 
     try:
         training_results = trainer.train(
@@ -995,14 +1158,6 @@ def main():
     finally:
         if vllm_client:
             vllm_client.close_communicator()
-
-    # timestamp = datetime.datetime.now().strftime('%Y_%m_%d_%H_%M_%S')
-    # file_name = f"visual_mem_{timestamp}.pickle"
-    # # save record:
-    # torch.cuda.memory._dump_snapshot(file_name)
-
-    # # Stop recording memory snapshot history:
-    # torch.cuda.memory._record_memory_history(enabled=None)
 
     # Save training results (only on rank 0)
     if rank == 0:

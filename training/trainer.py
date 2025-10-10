@@ -408,6 +408,21 @@ class GRPOTrainer:
         """Check if MLflow backend is enabled."""
         return isinstance(self.logger, MLflowLogger) and self.logger.enabled
 
+    def _get_current_lr(self) -> float:
+        try:
+            if self.deepspeed_engine and hasattr(self.deepspeed_engine, "get_lr"):
+                lr = self.deepspeed_engine.get_lr()
+                if isinstance(lr, (list, tuple)):
+                    return float(lr[0]) if lr else 0.0
+                return float(lr)
+            if self.optimizer and hasattr(self.optimizer, "param_groups"):
+                groups = self.optimizer.param_groups
+                if groups:
+                    return float(groups[0].get("lr", 0.0))
+            return 0.0
+        except Exception:
+            return 0.0
+
     def _build_combined_reward_fn(self):
         """Combine user-defined reward UDF and reward model outputs by summation."""
         udf = self.user_reward_function
@@ -447,6 +462,8 @@ class GRPOTrainer:
             self.console_logger.info(
                 f"DeepSpeed initialized with ZeRO stage {self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)}"
             )
+
+            self.console_logger.info(f"Initial LR: {self._get_current_lr():.6e}")
 
         except Exception as e:
             self.console_logger.error(f"Failed to initialize DeepSpeed: {e}")
@@ -1000,15 +1017,16 @@ class GRPOTrainer:
                 )
 
                 loss = loss_outputs["loss"]
+                # torch.cuda.synchronize()
+                # torch.cuda.reset_peak_memory_stats()
 
                 # Backward pass
                 self.policy_model.backward(loss)
-                torch.cuda.reset_peak_memory_stats()
                 # Update parameters
                 self.policy_model.step()
-                print(torch.cuda.max_memory_allocated()/1e6, "MB")
-                self.console_logger.info(f"max memory allocated: {torch.cuda.max_memory_allocated()/1e6} MB")
 
+                # torch.cuda.synchronize()
+                # print("step peak MB:",torch.cuda.max_memory_allocated()/1024**2)
 
             # Record metrics
             epoch_losses.append(loss.item())
@@ -1116,8 +1134,13 @@ class GRPOTrainer:
             "policy_loss": loss_outputs["policy_loss"].item(),
             "kl_loss": loss_outputs["kl_loss"].item(),
             "avg_reward": np.mean(rewards),
-            "ratio_mean": loss_outputs.get("ratio_mean", 0).item(),
-            "num_groups": loss_outputs.get("num_groups", 0).item(),
+            "ratio_mean": loss_outputs.get("ratio_mean", torch.tensor(0.0)).item()
+            if isinstance(loss_outputs.get("ratio_mean", 0), torch.Tensor)
+            else float(loss_outputs.get("ratio_mean", 0)),
+            "num_groups": int(loss_outputs.get("num_groups", 0))
+            if not isinstance(loss_outputs.get("num_groups", 0), torch.Tensor)
+            else int(loss_outputs["num_groups"].item()),
+            "lr": float(self._get_current_lr()),
         }
 
         if self.logger.enabled:
@@ -1125,7 +1148,8 @@ class GRPOTrainer:
 
         self.console_logger.info(
             f"Step {self.global_step}: Loss={log_data['loss']:.4f}, "
-            f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}"
+            f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}, "
+            f"LR={log_data['lr']:.6e}"
         )
 
     def _log_conversation_samples(

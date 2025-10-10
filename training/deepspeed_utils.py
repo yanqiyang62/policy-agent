@@ -148,6 +148,24 @@ def setup_deepspeed_config(
         offload_param_pin_memory=bool(kwargs.get("offload_param_pin_memory", True)),
     )
 
+    if zero_stage == 3:
+        zero_cfg["stage3_gather_16bit_weights_on_model_save"] = True
+        zero_cfg["overlap_comm"] = False
+        zero_cfg["contiguous_gradients"] = False
+        zero_cfg["reduce_scatter"] = True
+        zero_cfg["allgather_partitions"] = True
+        zero_cfg["round_robin_gradients"] = True
+        zero_cfg["sub_group_size"] = 2e6
+        zero_cfg["reduce_bucket_size"] = 2e7
+        zero_cfg["allgather_bucket_size"] = 2e7
+        zero_cfg["zero_quantized_weights"] = False
+        zero_cfg["zero_quantized_gradients"] = False
+        zero_cfg["stage3_prefetch_bucket_size"] = 2e7
+        zero_cfg["stage3_param_persistence_threshold"] = 0
+        zero_cfg["stage3_max_live_parameters"] = 2e7
+        zero_cfg["stage3_max_reuse_distance"] = 2e7
+        zero_cfg["stage3_gather_16bit_weights_on_model_save"] = True
+
     # ---- Activation checkpointing ----
     act_ckpt_cfg = {
         "partition_activations": bool(kwargs.get("partition_activations", False)),
