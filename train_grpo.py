@@ -19,7 +19,7 @@ from models import InferenceModel, OnlineModel, OpenAIModel
 from models.vllm_model import VLLMModel
 from rollouts import BeamSearchRollout, DialogueNode, ScenarioConfigLoader
 from rollouts.base import MaxDepthTermination, RuleBasedTermination
-from training import GRPOTrainer, setup_deepspeed_config, ConsoleLogger
+from training import GRPOTrainer, setup_deepspeed_config, ConsoleLogger, ProgressiveCurriculumTrainer
 from training.trainer_fsdp import GRPOTrainerFSDP
 from utils.vllm_client import VLLMClient
 
@@ -122,6 +122,75 @@ def parse_args() -> argparse.Namespace:
         "--do_evaluation", 
         action="store_true", 
         help="Whether to do evaluation"
+    )
+    
+    # Early stopping arguments
+    parser.add_argument(
+        "--max_train_steps",
+        type=int,
+        default=None,
+        help="Maximum number of training steps (if set, overrides num_epochs)"
+    )
+    parser.add_argument(
+        "--early_stopping_patience",
+        type=int,
+        default=None,
+        help="Number of steps with no reward improvement before stopping"
+    )
+    parser.add_argument(
+        "--early_stopping_threshold",
+        type=float,
+        default=0.01,
+        help="Minimum reward improvement to be considered as improvement"
+    )
+    parser.add_argument(
+        "--reward_convergence_window",
+        type=int,
+        default=5,
+        help="Window size for computing reward moving average for convergence check"
+    )
+    
+    # Curriculum learning arguments
+    parser.add_argument(
+        "--enable_curriculum",
+        action="store_true",
+        help="Enable progressive curriculum learning"
+    )
+    parser.add_argument(
+        "--max_curriculum_rounds",
+        type=int,
+        default=5,
+        help="Maximum number of curriculum rounds"
+    )
+    parser.add_argument(
+        "--num_turns_per_round",
+        type=int,
+        default=1,
+        help="Number of dialogue turns to train per curriculum round"
+    )
+    parser.add_argument(
+        "--max_steps_per_round",
+        type=int,
+        default=None,
+        help="Maximum training steps per curriculum round"
+    )
+    parser.add_argument(
+        "--min_round_reward",
+        type=float,
+        default=0.5,
+        help="Minimum reward to continue to next curriculum round"
+    )
+    parser.add_argument(
+        "--round_improvement_threshold",
+        type=float,
+        default=0.01,
+        help="Minimum improvement between curriculum rounds"
+    )
+    parser.add_argument(
+        "--round_improvement_window",
+        type=int,
+        default=3,
+        help="Window for checking round-to-round improvement"
     )
 
     # Rollout arguments
@@ -404,7 +473,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--scenarios_jsonl",
         type=str,
-        required=True,
+        default=None,
         help="Path to JSONL with system prompt, persona, and trigger utterances",
     )
     parser.add_argument(
@@ -412,6 +481,17 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Only load specified scenario_id (optional)",
+    )
+    parser.add_argument(
+        "--training_data_jsonl",
+        type=str,
+        default=None,
+        help="Path to JSONL training data with conversation_history field",
+    )
+    parser.add_argument(
+        "--use_user_system_messages",
+        action="store_true",
+        help="Use system_messages_user instead of system_messages_assistant",
     )
 
     # Other arguments
@@ -758,8 +838,97 @@ def create_rollout(
     return rollout
 
 
+def create_training_data_from_conversations(args) -> List[DialogueNode]:
+    """Create training data from JSONL with conversation_history field.
+    
+    Expected JSONL format:
+    {
+        "conversation_history": [
+            {"role": "system", "content": "..."},
+            {"role": "user", "content": "..."},
+            {"role": "assistant", "content": "..."},
+            ...
+        ],
+        "system_messages_user": [{"role": "system", "content": "..."}],  # optional
+        "metadata": {...}  # optional
+    }
+    """
+    if not args.training_data_jsonl:
+        raise ValueError("--training_data_jsonl is required when using conversation data")
+    
+    root_nodes: List[DialogueNode] = []
+    
+    with open(args.training_data_jsonl, 'r', encoding='utf-8') as f:
+        for line_num, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Invalid JSON on line {line_num}: {e}") from e
+            
+            if "conversation_history" not in data:
+                raise ValueError(f"Missing 'conversation_history' field on line {line_num}")
+            
+            conversation_history = data["conversation_history"]
+            if not conversation_history:
+                continue
+            
+            # Build dialogue tree from conversation history
+            # Find the last user message as the root
+            root = None
+            current = None
+            
+            for msg in conversation_history:
+                role = msg.get("role", "user")
+                content = msg.get("content", "")
+                
+                # Skip system messages in tree building
+                if role == "system":
+                    continue
+                
+                node = DialogueNode(
+                    message=content,
+                    role=role,
+                    metadata=data.get("metadata", {}).copy() if current is None else {}
+                )
+                
+                if root is None:
+                    root = node
+                    current = node
+                    # Attach system messages to root
+                    if args.use_user_system_messages and "system_messages_user" in data:
+                        root.metadata["system_messages_user"] = data["system_messages_user"]
+                        root.metadata["system_messages_assistant"] = data.get("system_messages_assistant", [])
+                    elif "system_messages_assistant" in data:
+                        root.metadata["system_messages_assistant"] = data["system_messages_assistant"]
+                        root.metadata["system_messages_user"] = data.get("system_messages_user", [])
+                else:
+                    current.add_child(node)
+                    current = node
+            
+            if root is not None:
+                root_nodes.append(root)
+    
+    if not root_nodes:
+        raise ValueError(f"No valid conversation data loaded from {args.training_data_jsonl}")
+    
+    return root_nodes
+
+
 def create_training_data(args) -> List[DialogueNode]:
-    """Create training data strictly from JSONL scenarios."""
+    """Create training data from JSONL scenarios or conversation data."""
+    
+    # Use conversation data if provided
+    if args.training_data_jsonl:
+        return create_training_data_from_conversations(args)
+    
+    # Otherwise use scenario-based data
+    if not args.scenarios_jsonl:
+        raise ValueError("Either --training_data_jsonl or --scenarios_jsonl must be provided")
+    
     loader = ScenarioConfigLoader(args.scenarios_jsonl)
     scenarios = loader.all()
     
@@ -928,20 +1097,6 @@ def setup_deepspeed_configuration(args: argparse.Namespace) -> Optional[dict]:
             )
         if 'train_micro_batch_size_per_gpu' not in deepspeed_config:
             deepspeed_config['train_micro_batch_size_per_gpu'] = args.batch_size
-
-        # Final CLI override for DeepSpeed CPU offload to cover both config-file and generated config
-        # import ipdb
-        # ipdb.set_trace()
-        # zero_cfg = deepspeed_config.get("zero_optimization", {})
-        # if args.disable_ds_cpu_offload:
-        #     zero_cfg.pop("offload_optimizer", None)
-        #     zero_cfg.pop("offload_param", None)
-        # else:
-        #     if args.ds_cpu_offload or args.offload_optimizer:
-        #         zero_cfg["offload_optimizer"] = {"device": "cpu", "pin_memory": True}
-        #     if args.ds_cpu_offload or args.offload_param:
-        #         zero_cfg["offload_param"] = {"device": "cpu", "pin_memory": True}
-        # deepspeed_config["zero_optimization"] = zero_cfg
         return deepspeed_config
 
 
@@ -1134,30 +1289,71 @@ def main():
             console_logger.info("Evaluation disabled (do_evaluation=False)")
 
     # Start training
-    console_logger.info("\nStarting GRPO training...")
-
-    try:
-        training_results = trainer.train(
-            train_root_nodes=train_root_nodes,
-            num_epochs=args.num_epochs,
-            num_turns=args.num_turns,
-            responses_per_turn=args.responses_per_turn,
-            batch_size=args.batch_size,
-            eval_root_nodes=eval_root_nodes,
-            kl_coef=args.kl_coef,
-            clip_coef=args.clip_coef,
-            do_evaluation=args.do_evaluation,
-            return_logprobs=args.return_logprobs,
+    if args.enable_curriculum:
+        console_logger.info("\nStarting Progressive Curriculum Learning...")
+        
+        # Create curriculum trainer
+        curriculum_trainer = ProgressiveCurriculumTrainer(
+            trainer=trainer,
+            rollout=rollout,
+            output_dir=args.output_dir,
+            console_logger=console_logger,
         )
-    except Exception as e:
-        console_logger.error(f"Training failed: {e}")
-        if vllm_client:
-            vllm_client.close_communicator()
-        traceback.print_exc()
-        sys.exit(1)
-    finally:
-        if vllm_client:
-            vllm_client.close_communicator()
+        
+        try:
+            training_results = curriculum_trainer.train_progressive(
+                initial_root_nodes=train_root_nodes,
+                max_curriculum_rounds=args.max_curriculum_rounds,
+                num_turns_per_round=args.num_turns_per_round,
+                responses_per_turn=args.responses_per_turn,
+                batch_size=args.batch_size,
+                kl_coef=args.kl_coef,
+                clip_coef=args.clip_coef,
+                max_steps_per_round=args.max_steps_per_round,
+                early_stopping_patience=args.early_stopping_patience,
+                early_stopping_threshold=args.early_stopping_threshold,
+                reward_convergence_window=args.reward_convergence_window,
+                min_round_reward=args.min_round_reward,
+                round_improvement_threshold=args.round_improvement_threshold,
+                round_improvement_window=args.round_improvement_window,
+                return_logprobs=args.return_logprobs,
+                num_epochs=args.num_epochs,
+            )
+        except Exception as e:
+            console_logger.error(f"Curriculum training failed: {e}")
+            if vllm_client:
+                vllm_client.close_communicator()
+            traceback.print_exc()
+            sys.exit(1)
+    else:
+        console_logger.info("\nStarting GRPO training...")
+
+        try:
+            training_results = trainer.train(
+                train_root_nodes=train_root_nodes,
+                num_epochs=args.num_epochs,
+                num_turns=args.num_turns,
+                responses_per_turn=args.responses_per_turn,
+                batch_size=args.batch_size,
+                eval_root_nodes=eval_root_nodes,
+                kl_coef=args.kl_coef,
+                clip_coef=args.clip_coef,
+                do_evaluation=args.do_evaluation,
+                return_logprobs=args.return_logprobs,
+                max_train_steps=args.max_train_steps,
+                early_stopping_patience=args.early_stopping_patience,
+                early_stopping_threshold=args.early_stopping_threshold,
+                reward_convergence_window=args.reward_convergence_window,
+            )
+        except Exception as e:
+            console_logger.error(f"Training failed: {e}")
+            if vllm_client:
+                vllm_client.close_communicator()
+            traceback.print_exc()
+            sys.exit(1)
+        finally:
+            if vllm_client:
+                vllm_client.close_communicator()
 
     # Save training results (only on rank 0)
     if rank == 0:

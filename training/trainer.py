@@ -31,6 +31,7 @@ from .data_utils import (
     parse_rollout_data,
 )
 from .deepspeed_utils import initialize_deepspeed, save_deepspeed_checkpoint
+from .early_stopping import EarlyStopping
 
 _MLFLOW_AVAILABLE = importlib.util.find_spec("mlflow") is not None
 
@@ -651,6 +652,10 @@ class GRPOTrainer:
         kl_coef: float = 0.1,
         clip_coef: float = 0.2,
         do_evaluation: bool = False,
+        max_train_steps: Optional[int] = None,
+        early_stopping_patience: Optional[int] = None,
+        early_stopping_threshold: float = 0.01,
+        reward_convergence_window: int = 5,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Start training with logging
@@ -664,6 +669,10 @@ class GRPOTrainer:
             eval_root_nodes: Evaluation root nodes list
             kl_coef: KL divergence coefficient
             clip_coef: PPO clipping coefficient
+            max_train_steps: Maximum number of training steps (overrides num_epochs if set)
+            early_stopping_patience: Steps with no improvement before stopping
+            early_stopping_threshold: Minimum reward improvement threshold
+            reward_convergence_window: Window size for reward moving average
             **kwargs: Other parameters
 
         Returns:
@@ -677,6 +686,22 @@ class GRPOTrainer:
         self.console_logger.info(f"Batch size: {batch_size}")
         self.console_logger.info(f"KL coefficient: {kl_coef}")
         self.console_logger.info(f"Clipping coefficient: {clip_coef}")
+        
+        # Early stopping configuration
+        if max_train_steps:
+            self.console_logger.info(f"Max training steps: {max_train_steps}")
+        if early_stopping_patience:
+            self.console_logger.info(f"Early stopping patience: {early_stopping_patience}")
+            self.console_logger.info(f"Early stopping threshold: {early_stopping_threshold}")
+            self.console_logger.info(f"Reward convergence window: {reward_convergence_window}")
+        
+        # Initialize early stopping
+        early_stopping = EarlyStopping(
+            patience=early_stopping_patience,
+            threshold=early_stopping_threshold,
+            window_size=reward_convergence_window,
+            max_steps=max_train_steps,
+        )
 
         start_time = time.time()
 
@@ -749,6 +774,31 @@ class GRPOTrainer:
                         self.logger.log_metrics(
                             {"best_reward": float(self.best_reward)}, step=self.global_step
                         )
+            
+            # Check early stopping (all ranks need to check)
+            current_reward = eval_metrics.get(
+                "eval_avg_reward", train_metrics.get("avg_reward", 0)
+            )
+            should_stop, stop_reason = early_stopping.should_stop(current_reward)
+            
+            if should_stop:
+                self.console_logger.info(f"\n早停触发: {stop_reason}")
+                
+                # Get early stopping statistics
+                es_stats = early_stopping.get_stats()
+                if self.logger.enabled and self.rank == 0:
+                    self.logger.log_metrics(
+                        {
+                            "early_stop/best_reward": es_stats["best_reward"],
+                            "early_stop/best_step": es_stats["best_step"],
+                            "early_stop/no_improvement_count": es_stats["no_improvement_count"],
+                            "early_stop/reward_ma": es_stats["reward_ma"],
+                            "early_stop/reward_improvement": es_stats["reward_improvement"],
+                        },
+                        step=self.global_step
+                    )
+                
+                break
 
             # Periodic checkpoint saving (only on rank 0)
             if (epoch + 1) % max(1, num_epochs // 5) == 0 and self.rank == 0:
