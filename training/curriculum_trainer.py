@@ -218,8 +218,7 @@ class ProgressiveCurriculumTrainer:
                 current_root_nodes=current_root_nodes,
                 round_idx=round_idx,
                 num_turns=1,
-                responses_per_turn=1,
-                is_gen=False,
+                responses_per_turn=1
             )
             
             if not next_round_nodes:
@@ -306,7 +305,7 @@ class ProgressiveCurriculumTrainer:
         current_root_nodes: List[DialogueNode],
         round_idx: int,
         num_turns: int = 1,
-        responses_per_turn: int = 2,
+        responses_per_turn: int = 1,
     ) -> List[DialogueNode]:
         """Generate training data for the next round by extending current dialogues.
         
@@ -322,6 +321,14 @@ class ProgressiveCurriculumTrainer:
         next_round_nodes = []
         
         self.console_logger.info(f"  Extending {len(current_root_nodes)} dialogues...")
+        for root_node in current_root_nodes:
+            stack = [root_node]
+            while stack:
+                current = stack.pop()
+                # Filter out is_gen children
+                current.children = [child for child in current.children if not child.is_gen]
+                # Add remaining children to stack for processing
+                stack.extend(current.children)
         
         for idx, root_node in enumerate(current_root_nodes):
             try:
@@ -330,6 +337,7 @@ class ProgressiveCurriculumTrainer:
                     root_node=root_node,
                     num_turns=num_turns,
                     responses_per_turn=responses_per_turn,
+                    is_gen=False,
                 )
                 
                 # Get the leaf nodes as starting points for next round
