@@ -33,6 +33,7 @@ class DialogueNode:
     generation_id: Optional[str] = None
     model_name: Optional[str] = None
     logprobs: Optional[Any] = None
+    is_gen:bool = False
 
     # Additional metadata
     metadata: Dict[str, Any] = None

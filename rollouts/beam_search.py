@@ -66,6 +66,7 @@ class BeamSearchRollout(BaseRollout):
         root_node: DialogueNode,
         num_turns: int = 3,
         responses_per_turn: int = 2,
+        is_gen: bool = False,
         **kwargs: Any,
     ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
         """Perform beam search rollout.
@@ -85,7 +86,7 @@ class BeamSearchRollout(BaseRollout):
         # Perform beam search for specified number of turns
         for turn in range(num_turns):
             current_beam = self._expand_beam(
-                current_beam, responses_per_turn=responses_per_turn, **kwargs
+                current_beam, responses_per_turn=responses_per_turn, is_gen=is_gen, **kwargs
             )
 
             # Early termination if all nodes are terminal

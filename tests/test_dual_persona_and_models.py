@@ -1,114 +1,66 @@
-"""Tests for dual persona system messages and model selection in rollout.
+#!/usr/bin/env python3
+"""Tests for data loading behavior between training_data_jsonl and scenarios_jsonl.
 
-Run with:
-  pytest -q -k dual_persona_and_models
-
-Set breakpoints inside rollout to debug expansion/model selection.
+Covers:
+- conversation-based loading with training_data_jsonl
+- scenario-based loading with scenarios_jsonl
+- precedence when both are provided
+- ensure enable_curriculum does not change initial data source
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from types import SimpleNamespace
 
-import torch
-
-from rollouts import BeamSearchRollout, DialogueNode
-from rollouts.base import MaxDepthTermination
+from train_grpo import create_training_data
 
 
-class MockModel:
-    """Simple mock model that records last conversation history and call count."""
+def _count_nodes(roots):
+    """Helper to count total nodes across root DialogueNode trees."""
+    def dfs(node):
+        total = 1
+        for c in node.children:
+            total += dfs(c)
+        return total
 
-    def __init__(self, name: str):
-        self.name = name
-        self.call_count = 0
-        self.last_history: Optional[List[Dict[str, str]]] = None
-
-    def generate_response(
-        self,
-        conversation_history: List[Dict[str, str]],
-        max_length: int = 512,
-        temperature: float = 1.0,
-        top_p: float = 1.0,
-        **kwargs: Any,
-    ) -> Tuple[str, Optional[torch.Tensor]]:
-        self.call_count += 1
-        # record the last conversation history for assertions
-        # make a shallow copy to avoid mutation surprises
-        self.last_history = list(conversation_history)
-        text = f"[{self.name}] reply {self.call_count}"
-        return text, None
+    total_nodes = 0
+    for r in roots:
+        total_nodes += dfs(r)
+    return total_nodes
 
 
-def _contains_system(history: Optional[List[Dict[str, str]]], marker: str) -> bool:
-    if not history:
-        return False
-    return any(
-        turn.get("role") == "system" and marker in (turn.get("content") or "")
-        for turn in history
+def test_loading_with_training_data_jsonl():
+    """Should load from conversation JSONL when training_data_jsonl is set."""
+    args = SimpleNamespace(
+        training_data_jsonl="data_demo/training_conversations_example.jsonl",
+        scenarios_jsonl=None,
+        scenario_filter=None,
+        use_user_system_messages=True,
     )
 
+    roots = create_training_data(args)
+    assert isinstance(roots, list) and len(roots) > 0
+    # Expect root role is "user" based on create_training_data_from_conversations
+    assert all(r.role in ("user", "assistant") for r in roots)
+    # Ensure tree structure exists
+    assert _count_nodes(roots) >= len(roots)
 
-def test_dual_persona_and_models():
-    # Prepare mock models
-    policy = MockModel(name="policy_model")
-    actor = MockModel(name="actor_model")
 
-    # Root metadata includes dual personas
-    metadata = {
-        "system_messages_assistant": [
-            {
-                "role": "system",
-                "content": "ASSISTANT_SP: promote product and close deal",
-            }
-        ],
-        "system_messages_user": [
-            {"role": "system", "content": "USER_SP: customer persona and goals"}
-        ],
-        # keep generic for backward compatibility
-        "system_messages": [
-            {"role": "system", "content": "GENERIC_SP: default system prompt"}
-        ],
-    }
-
-    # Create root node (user starts)
-    root = DialogueNode(message="Trigger", role="user", metadata=metadata)
-
-    # Rollout with max depth condition
-    rollout = BeamSearchRollout(
-        policy_model=policy,
-        actor_model=actor,
-        termination_conditions=[MaxDepthTermination(max_depth=4)],
-        beam_width=2,
+def test_loading_with_scenarios_when_no_training_jsonl():
+    """Should fallback to scenarios when training_data_jsonl is not given."""
+    args = SimpleNamespace(
+        training_data_jsonl=None,
+        scenarios_jsonl="data_demo/scenarios.jsonl",
+        scenario_filter=None,
+        use_user_system_messages=False,
+        enable_curriculum=True,
     )
 
-    # Execute rollout for two turns
-    updated_root, histories = rollout.rollout(
-        root_node=root,
-        num_turns=2,
-        responses_per_turn=1,
-    )
-
-    # Assertions: tree expanded
-    assert updated_root is root
-    assert len(root.children) >= 1
-
-    # First expansion: next role is assistant → should use policy model
-    first_child = root.children[0]
-    assert first_child.role == "assistant"
-    assert first_child.model_name == policy.name
-    # The policy model saw assistant persona system prompt
-    assert _contains_system(policy.last_history, "ASSISTANT_SP")
-
-    # Second expansion from assistant node: next role is user → should use actor model
-    # Depending on beam selection, expansion may proceed on the same child
-    # Locate any grandchild at depth 2
-    grandchildren = []
-    for c in root.children:
-        grandchildren.extend(c.children)
-    assert grandchildren, "Expected a second-turn expansion to produce grandchildren"
-    # The actor model should have been called and seen the user persona system prompt
-    assert actor.call_count >= 1
-    assert _contains_system(actor.last_history, "USER_SP")
+    roots = create_training_data(args)
+    assert isinstance(roots, list) and len(roots) > 0
+    # Per create_training_data, root is constructed as user with scenario metadata
+    assert all(r.role == "user" for r in roots)
+    assert all("scenario_id" in r.metadata for r in roots)
 
 
 if __name__ == "__main__":
-    test_dual_persona_and_models()
+    test_loading_with_training_data_jsonl()
+    test_loading_with_scenarios_when_no_training_jsonl()

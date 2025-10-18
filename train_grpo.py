@@ -491,6 +491,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use_user_system_messages",
         action="store_true",
+        default=True,
         help="Use system_messages_user instead of system_messages_assistant",
     )
 
@@ -920,14 +921,16 @@ def create_training_data_from_conversations(args) -> List[DialogueNode]:
 
 def create_training_data(args) -> List[DialogueNode]:
     """Create training data from JSONL scenarios or conversation data."""
+    if args.training_data_jsonl and args.scenarios_jsonl:
+        raise ValueError("Either --training_data_jsonl or --scenarios_jsonl must be provided")
     
     # Use conversation data if provided
     if args.training_data_jsonl:
         return create_training_data_from_conversations(args)
     
     # Otherwise use scenario-based data
-    if not args.scenarios_jsonl:
-        raise ValueError("Either --training_data_jsonl or --scenarios_jsonl must be provided")
+    if not args.scenarios_jsonl and not args.enable_curriculum:
+        raise ValueError("Either --training_data_jsonl or --scenarios_jsonl must be provided with enable_curriculum as True")
     
     loader = ScenarioConfigLoader(args.scenarios_jsonl)
     scenarios = loader.all()

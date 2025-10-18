@@ -538,13 +538,6 @@ class GRPOTrainerFSDP:
             except Exception as _e:
                 self.console_logger.warning(f"auto_wrap_policy setup failed: {_e}; using default")
                 auto_wrap_policy = None
-
-
-
-
-
-
-
             # Wrap the model
             # 注意：不要对已加载权重使用 to_empty，否则会造成 storage=0
             self.policy_model.model = FSDP(

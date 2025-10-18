@@ -704,7 +704,6 @@ class GRPOTrainer:
         )
 
         start_time = time.time()
-
         # Log training configuration (only on rank 0)
         if self.logger.enabled and self.rank == 0:
             self.logger.log_params(
@@ -864,11 +863,16 @@ class GRPOTrainer:
 
         # Process training data in batches
         num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
-
         random.shuffle(train_root_nodes)
         # clear train_root_nodes children
         for root_node in train_root_nodes:
-            root_node.children = []
+            stack = [root_node]
+            while stack:
+                current = stack.pop()
+                # Filter out is_gen children
+                current.children = [child for child in current.children if not child.is_gen]
+                # Add remaining children to stack for processing
+                stack.extend(current.children)
 
         if self.rank == 0:
             progress_bar = tqdm(range(num_batches), desc=f"Training Epoch {self.epoch + 1}")
@@ -1291,7 +1295,6 @@ class GRPOTrainer:
 
     def _log_final_artifacts(self) -> None:
         """Log final artifacts to MLflow"""
-        # Skip final model logging to MLflow to avoid uploading large model files
         # final_model_dir = os.path.join(self.output_dir, "final_model")
         # if self.logger.enabled and os.path.exists(final_model_dir):
             # self.logger.log_artifact(final_model_dir, "final_model")
@@ -1310,13 +1313,6 @@ class GRPOTrainer:
         reward_history_path = os.path.join(self.output_dir, "reward_history.json")
         if self.logger.enabled and os.path.exists(reward_history_path):
             self.logger.log_artifact(reward_history_path, "reward_history.json")
-
-        # Skip model logging to MLflow
-        # self.logger.log_model(
-        #     self.policy_model.model,
-        #     "model",
-        #     registered_model_name=f"grpo-{self.policy_model.name}",
-        # )
 
     def get_rollout_history(self) -> List[Dict[str, Any]]:
         """Get rollout history"""

@@ -122,7 +122,7 @@ class BaseRollout(ABC):
 
     @abstractmethod
     def rollout(
-        self, root_node: DialogueNode, num_turns: int = 3, **kwargs: Any
+        self, root_node: DialogueNode, num_turns: int = 3, is_gen: bool = True, **kwargs: Any
     ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
         """Perform rollout search from root node.
 
@@ -195,6 +195,7 @@ class BaseRollout(ABC):
         num_responses: int = 1,
         model: Optional[ModelInterface] = None,
         sampling: bool = False,
+        is_gen: bool = True,
         **gen_kwargs: Any,
     ) -> List[DialogueNode]:
         """Expand a node by generating child responses.
@@ -214,20 +215,20 @@ class BaseRollout(ABC):
             node.mark_terminal(reason)
             return []
 
+        # Determine next role based on conversation history
+        # This is more robust than relying on node.role, especially when
+        # continuing from existing dialogue history
+        next_role = self._get_next_role(node)
+
         # Get conversation history with persona-specific system messages.
         # If next_role is assistant (policy speaks), prefer assistant-oriented system key;
         # if next_role is user (customer speaks), prefer user-oriented system key.
         system_key = None
-        if node.role == "user":
-            # Next is assistant
+        if next_role == "assistant":
             system_key = "system_messages_assistant"
         else:
-            # Next is user
             system_key = "system_messages_user"
         history = node.get_conversation_history(system_messages_key=system_key)
-
-        # Determine next role (alternate between user/assistant)
-        next_role = "assistant" if node.role == "user" else "user"
 
         # Select model based on next role if not explicitly provided
         # - When assistant responds, use policy_model
@@ -269,6 +270,7 @@ class BaseRollout(ABC):
                 logprobs=logprobs,  # Save logprobs from rollout time policy (π_old)
                 generation_id=f"{node.generation_id or 'root'}_{i}",
                 model_name=getattr(model_to_use, "name", "unknown"),
+                is_gen=True,
             )
 
             # Check termination for new child
@@ -280,6 +282,38 @@ class BaseRollout(ABC):
             children.append(child)
 
         return children
+
+    def _get_next_role(self, node: DialogueNode) -> str:
+        """Determine the next role based on conversation history.
+
+        This method determines who should speak next by examining the full
+        conversation history, rather than just the current node's role.
+        This is more robust when continuing from existing dialogue history.
+
+        Args:
+            node: Current dialogue node
+
+        Returns:
+            Next role ("user" or "assistant")
+        """
+        # Get the conversation history (excluding system messages)
+        history = node.get_conversation_history(system_messages_key=None)
+        
+        # Filter out system messages to get only user/assistant messages
+        conversation_turns = [
+            turn for turn in history 
+            if turn.get("role") in ["user", "assistant"]
+        ]
+        
+        # If there are no turns yet (empty conversation), default to "user" first
+        if not conversation_turns:
+            return "user"
+        
+        # The next role should alternate from the last role
+        last_role = conversation_turns[-1].get("role", "user")
+        next_role = "assistant" if last_role == "user" else "user"
+        
+        return next_role
 
     def _normalize_history_for_assistant_generation(
         self, history: List[Dict[str, str]], next_role: str

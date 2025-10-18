@@ -217,8 +217,9 @@ class ProgressiveCurriculumTrainer:
             next_round_nodes = self._generate_next_round_data(
                 current_root_nodes=current_root_nodes,
                 round_idx=round_idx,
-                num_turns=num_turns_per_round,
-                responses_per_turn=responses_per_turn,
+                num_turns=1,
+                responses_per_turn=1,
+                is_gen=False,
             )
             
             if not next_round_nodes:
