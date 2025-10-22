@@ -843,6 +843,7 @@ class GRPOTrainer:
         deepspeed.get_accelerator().empty_cache()
         if dist.is_initialized():
             dist.barrier()
+
     def _train_epoch(
         self,
         train_root_nodes: List[DialogueNode],
@@ -864,6 +865,10 @@ class GRPOTrainer:
         # Process training data in batches
         num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
         random.shuffle(train_root_nodes)
+
+
+
+
         # clear train_root_nodes children
         for root_node in train_root_nodes:
             stack = [root_node]
@@ -874,6 +879,39 @@ class GRPOTrainer:
                 # Add remaining children to stack for processing
                 stack.extend(current.children)
 
+        # collect current turn nodes
+        # make sure the real batch_size is fixed
+        current_turn_nodes = []
+        for root_node in train_root_nodes:
+            
+            current_node = root_node
+            for _ in range(root_node.count_descendants()):
+                assert current_node.count_paths() == 1, f"current_node path is bigger than 1, current_node.count_paths(): {current_node.count_paths()}"
+                current_node = current_node.children[0]
+            if not current_node.children:
+                current_turn_nodes.append(current_node)
+            assert current_node.role == 'user', f"current user node is not user, current_node.role: {current_node.role}"
+
+        assert len(current_turn_nodes) == len(train_root_nodes), f"current_turn_nodes: {len(current_turn_nodes)}, train_root_nodes: {len(train_root_nodes)}"
+
+        # Log current_turn_nodes depth statistics (rank 0 only)
+        if self.rank == 0:
+            depths = [node.depth for node in current_turn_nodes]
+            if depths:
+                avg_depth = float(np.mean(depths))
+                uniform = (min(depths) == max(depths))
+                if uniform:
+                    self.console_logger.info(
+                        f"Current turn nodes depth: all {depths[0]} (avg={avg_depth:.2f})"
+                    )
+                else:
+                    self.console_logger.info(
+                        f"Current turn nodes depth avg={avg_depth:.2f}, min={min(depths)}, max={max(depths)}"
+                    )
+
+        
+
+
         if self.rank == 0:
             progress_bar = tqdm(range(num_batches), desc=f"Training Epoch {self.epoch + 1}")
         else:
@@ -881,8 +919,8 @@ class GRPOTrainer:
 
         for batch_idx in progress_bar:
             start_idx = batch_idx * batch_size
-            end_idx = min(start_idx + batch_size, len(train_root_nodes))
-            batch_root_nodes = train_root_nodes[start_idx:end_idx]
+            end_idx = min(start_idx + batch_size, len(current_turn_nodes))
+            batch_root_nodes = current_turn_nodes[start_idx:end_idx]
 
             # if rollout_use_vllm, gather all batch_root_nodes to rank 0, do rollout, then scatter results
             if self.rollout_use_vllm:
@@ -1113,12 +1151,71 @@ class GRPOTrainer:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+        # Aggregate metrics across ranks to compute global averages
+        avg_loss_local = float(np.mean(epoch_losses)) if len(epoch_losses) > 0 else 0.0
+        avg_reward_local = float(np.mean(epoch_rewards)) if len(epoch_rewards) > 0 else 0.0
+        avg_policy_loss_local = float(np.mean(epoch_policy_losses)) if len(epoch_policy_losses) > 0 else 0.0
+        avg_kl_loss_local = float(np.mean(epoch_kl_losses)) if len(epoch_kl_losses) > 0 else 0.0
+
+        # Use sum-and-count to avoid bias if ranks have different numbers of steps/samples
+        loss_sum_local = float(np.sum(epoch_losses)) if len(epoch_losses) > 0 else 0.0
+        loss_count_local = float(len(epoch_losses))
+        reward_sum_local = float(np.sum(epoch_rewards)) if len(epoch_rewards) > 0 else 0.0
+        reward_count_local = float(len(epoch_rewards))
+        policy_sum_local = float(np.sum(epoch_policy_losses)) if len(epoch_policy_losses) > 0 else 0.0
+        policy_count_local = float(len(epoch_policy_losses))
+        kl_sum_local = float(np.sum(epoch_kl_losses)) if len(epoch_kl_losses) > 0 else 0.0
+        kl_count_local = float(len(epoch_kl_losses))
+        num_samples_local = float(len(current_turn_nodes))
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            device = self.policy_model.device if torch.cuda.is_available() else torch.device("cpu")
+            metrics_tensor = torch.tensor(
+                [
+                    loss_sum_local,
+                    loss_count_local,
+                    reward_sum_local,
+                    reward_count_local,
+                    policy_sum_local,
+                    policy_count_local,
+                    kl_sum_local,
+                    kl_count_local,
+                    num_samples_local,
+                ],
+                dtype=torch.float64,
+                device=device,
+            )
+            torch.distributed.all_reduce(metrics_tensor, op=torch.distributed.ReduceOp.SUM)
+            (
+                loss_sum,
+                loss_count,
+                reward_sum,
+                reward_count,
+                policy_sum,
+                policy_count,
+                kl_sum,
+                kl_count,
+                num_samples_total,
+            ) = metrics_tensor.tolist()
+
+            avg_loss = float(loss_sum / loss_count) if loss_count > 0 else 0.0
+            avg_reward = float(reward_sum / reward_count) if reward_count > 0 else 0.0
+            avg_policy_loss = float(policy_sum / policy_count) if policy_count > 0 else 0.0
+            avg_kl_loss = float(kl_sum / kl_count) if kl_count > 0 else 0.0
+            num_samples = int(num_samples_total)
+        else:
+            avg_loss = avg_loss_local
+            avg_reward = avg_reward_local
+            avg_policy_loss = avg_policy_loss_local
+            avg_kl_loss = avg_kl_loss_local
+            num_samples = int(num_samples_local)
+
         return {
-            "avg_loss": np.mean(epoch_losses),
-            "avg_reward": np.mean(epoch_rewards),
-            "avg_policy_loss": np.mean(epoch_policy_losses),
-            "avg_kl_loss": np.mean(epoch_kl_losses),
-            "num_samples": len(train_root_nodes),
+            "avg_loss": avg_loss,
+            "avg_reward": avg_reward,
+            "avg_policy_loss": avg_policy_loss,
+            "avg_kl_loss": avg_kl_loss,
+            "num_samples": num_samples,
         }
 
     def _evaluate(

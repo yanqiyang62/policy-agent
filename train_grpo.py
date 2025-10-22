@@ -1301,6 +1301,7 @@ def main():
             rollout=rollout,
             output_dir=args.output_dir,
             console_logger=console_logger,
+            rank=rank,
         )
         
         try:

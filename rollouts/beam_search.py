@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from .base import BaseRollout, ModelInterface, TerminationCondition
+from .base import BaseRollout, ModelInterface, TerminationCondition, MaxDepthTermination
 from .dialogue_node import DialogueNode
 
 
@@ -80,6 +80,27 @@ class BeamSearchRollout(BaseRollout):
         Returns:
             Tuple of (root_node, first_branch_histories)
         """
+        # Optionally relax max-depth termination to ensure we can realize the requested num_turns
+        # relative to the provided root depth. We temporarily raise MaxDepthTermination if needed
+        # and restore it after rollout.
+        original_max_depth = None
+        max_depth_condition: Optional[MaxDepthTermination] = None
+        for cond in self.termination_conditions:
+            if isinstance(cond, MaxDepthTermination):
+                max_depth_condition = cond
+                original_max_depth = cond.max_depth
+                break
+
+        if max_depth_condition is not None:
+            desired_depth = max(root_node.depth + num_turns, max_depth_condition.max_depth)
+            max_depth_condition.max_depth = desired_depth
+            if original_max_depth is not None and desired_depth > original_max_depth:
+                print(
+                    f"[BeamSearchRollout] Adjust MaxDepthTermination: "
+                    f"original={original_max_depth} -> effective={desired_depth} "
+                    f"(root_depth={root_node.depth}, num_turns={num_turns})"
+                )
+
         # Initialize beam with root node
         current_beam = [root_node]
 
@@ -97,6 +118,32 @@ class BeamSearchRollout(BaseRollout):
         first_branch_histories = root_node.get_first_branch_histories(
             max_width=self.beam_width
         )
+
+        # Verify achieved depth vs requested turns
+        leaf_nodes = root_node.get_leaf_nodes()
+        achieved_max_depth = max([n.depth for n in leaf_nodes], default=root_node.depth)
+        achieved_turns = achieved_max_depth - root_node.depth
+        target_depth = root_node.depth + num_turns
+        effective_max_depth = (
+            max_depth_condition.max_depth if max_depth_condition is not None else None
+        )
+        if achieved_turns < num_turns:
+            print(
+                f"[BeamSearchRollout][WARN] Depth shortfall: requested num_turns={num_turns} "
+                f"(target_depth={target_depth}), achieved_turns={achieved_turns} "
+                f"(achieved_max_depth={achieved_max_depth}). "
+                f"original_max_depth={original_max_depth}, effective_max_depth={effective_max_depth}. "
+                f"Possible early termination by max_depth or custom rules."
+            )
+        else:
+            print(
+                f"[BeamSearchRollout] Depth OK: requested num_turns={num_turns}, "
+                f"achieved_turns={achieved_turns} (effective_max_depth={effective_max_depth})"
+            )
+
+        # Restore original max depth if it was modified
+        if max_depth_condition is not None and original_max_depth is not None:
+            max_depth_condition.max_depth = original_max_depth
 
         return root_node, first_branch_histories
 

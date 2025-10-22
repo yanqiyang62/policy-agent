@@ -96,6 +96,7 @@ class ProgressiveCurriculumTrainer:
         rollout,
         output_dir: str,
         console_logger: Optional[ConsoleLogger] = None,
+        rank: int = 0,
     ):
         """Initialize progressive curriculum trainer.
         
@@ -109,6 +110,7 @@ class ProgressiveCurriculumTrainer:
         self.rollout = rollout
         self.output_dir = Path(output_dir)
         self.console_logger = console_logger or ConsoleLogger("Curriculum")
+        self.rank = rank
         
         # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -213,21 +215,95 @@ class ProgressiveCurriculumTrainer:
                 break
             
             # Generate data for next round
+            next_round_nodes: List[DialogueNode] = []
+            is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+            use_rank0_rollout = is_dist and getattr(self.trainer, "rollout_use_vllm", False)
+
             self.console_logger.info(f"\nGenerating data for round {round_idx + 1}...")
-            next_round_nodes = self._generate_next_round_data(
-                current_root_nodes=current_root_nodes,
-                round_idx=round_idx,
-                num_turns=1,
-                responses_per_turn=1
-            )
-            
-            if not next_round_nodes:
-                self.console_logger.info("无法生成下一轮数据，停止课程学习")
-                break
-            
-            # Save intermediate data
-            self._save_round_data(next_round_nodes, round_idx + 1)
-            
+            if use_rank0_rollout:
+                leader_rank = 0
+                world_size = torch.distributed.get_world_size()
+
+                # Gather current roots from all ranks to leader
+                gathered_lists = [None for _ in range(world_size)]
+                torch.distributed.all_gather_object(gathered_lists, current_root_nodes)
+
+                # Gather per-rank sizes for later splitting
+                sizes_list = [None for _ in range(world_size)]
+                torch.distributed.all_gather_object(sizes_list, [len(current_root_nodes)])
+
+                if self.rank == leader_rank:
+                    combined_root_nodes: List[DialogueNode] = []
+                    local_sizes: List[int] = []
+                    for lst, size_val in zip(gathered_lists, sizes_list):
+                        if lst:
+                            combined_root_nodes.extend(lst)
+                        local_sizes.append(size_val[0] if (size_val and len(size_val) > 0) else 0)
+
+                    # Generate once on leader
+                    combined_next_round_nodes = self._generate_next_round_data(
+                        current_root_nodes=combined_root_nodes,
+                        round_idx=round_idx,
+                        num_turns=2,
+                        responses_per_turn=1,
+                    )
+
+                    # Split results according to original per-rank sizes (best-effort)
+                    scattered_lists: List[List[DialogueNode]] = []
+                    start_idx = 0
+                    for size in local_sizes:
+                        end_idx = min(start_idx + size, len(combined_next_round_nodes))
+                        scattered_lists.append(combined_next_round_nodes[start_idx:end_idx])
+                        start_idx = end_idx
+                    # Append any leftover to the last rank's list
+                    if scattered_lists and start_idx < len(combined_next_round_nodes):
+                        scattered_lists[-1].extend(combined_next_round_nodes[start_idx:])
+                else:
+                    scattered_lists = [None for _ in range(world_size)]
+
+                # Ensure leader finishes generation before scatter
+                torch.distributed.barrier()
+
+                # Scatter per-rank next-round nodes
+                local_nodes = [None]
+                torch.distributed.scatter_object_list(local_nodes, scattered_lists, src=leader_rank)
+                next_round_nodes = local_nodes[0] if local_nodes[0] is not None else []
+            else:
+                # Non-distributed or rollout available on every rank
+                next_round_nodes = self._generate_next_round_data(
+                    current_root_nodes=current_root_nodes,
+                    round_idx=round_idx,
+                    num_turns=2,
+                    responses_per_turn=1
+                )
+
+            # In distributed mode, collectively decide whether to stop if any rank has no data
+            if is_dist:
+                torch.distributed.barrier()
+
+                device = (
+                    torch.device('cuda', torch.cuda.current_device())
+                    if torch.cuda.is_available()
+                    else torch.device('cpu')
+                )
+                has_data_local = 1 if len(next_round_nodes) > 0 else 0
+                has_data_tensor = torch.tensor([has_data_local], dtype=torch.int32, device=device)
+                torch.distributed.all_reduce(has_data_tensor, op=torch.distributed.ReduceOp.SUM)
+                world_size = torch.distributed.get_world_size()
+                all_have_data = int(has_data_tensor.item()) == world_size
+                if not all_have_data:
+                    self.console_logger.info("有进程无法生成下一轮数据，停止课程学习")
+                    break
+                # Optionally save next-round data for debugging on rank 0 only
+                if self.rank == 0 and next_round_nodes:
+                    self._save_round_data(next_round_nodes, round_idx + 1)
+            else:
+                if not next_round_nodes:
+                    self.console_logger.info("无法生成下一轮数据，停止课程学习")
+                    break
+                # Optionally save in single-process mode
+                self._save_round_data(next_round_nodes, round_idx + 1)
+
             # Use generated data for next round
             current_root_nodes = next_round_nodes
         
@@ -272,7 +348,8 @@ class ProgressiveCurriculumTrainer:
         
         # Calculate num_epochs based on max_steps if not provided
         # Use a large number if max_steps is set (early stopping will handle it)
-        num_epochs = kwargs.get('num_epochs', 100 if max_train_steps else 10)
+        # Pop to avoid passing duplicate 'num_epochs' to trainer.train via **kwargs
+        num_epochs = kwargs.pop('num_epochs', 100 if max_train_steps else 10)
         
         # Train using the base trainer
         training_results = self.trainer.train(
@@ -291,11 +368,26 @@ class ProgressiveCurriculumTrainer:
             **kwargs,
         )
         
+        # Synchronize best_reward across ranks (rank 0 holds the authoritative value)
+        local_best_reward = float(training_results.get('best_reward', float('-inf')))
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            device = (
+                torch.device('cuda', torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else torch.device('cpu')
+            )
+            best_reward_tensor = torch.tensor([local_best_reward], dtype=torch.float32, device=device)
+            # Broadcast rank 0's best_reward to all ranks
+            torch.distributed.broadcast(best_reward_tensor, src=0)
+            local_best_reward = float(best_reward_tensor.item())
+        # Ensure training_results carries the synchronized best_reward
+        training_results['best_reward'] = local_best_reward
+        
         round_time = time.time() - round_start_time
         
         return {
             "round": round_idx,
-            "best_reward": training_results.get('best_reward', 0.0),
+            "best_reward": local_best_reward,
             "training_time": round_time,
             "training_results": training_results,
         }
@@ -390,4 +482,9 @@ class ProgressiveCurriculumTrainer:
                 f.write(json.dumps(data, ensure_ascii=False) + '\n')
         
         self.console_logger.info(f"  Saved round {round_idx} data to {output_path}")
+
+    # Deprecated: we no longer reload next-round nodes from disk in distributed mode.
+    # Kept for compatibility, but unused.
+    def _load_round_data(self, round_idx: int) -> List[DialogueNode]:
+        return []
 

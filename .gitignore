@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 debug_outputs/
+mlruns/
+outputs/
 # C extensions
 *.so
 
@@ -204,3 +206,8 @@ tmp/
 # Model files (uncomment if you don't want to track large model files)
 # *.bin
 # *.safetensors
+
+data/
+mlruns/
+outputs/
+.vscode/

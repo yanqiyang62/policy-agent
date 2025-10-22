@@ -167,6 +167,68 @@ def response_length_center_reward_function(
     return y(length)
 
 
+
+def quality_reward(
+    node: DialogueNode, 
+    context: Optional[str] = None,
+    **kwargs
+) -> float:
+    """Reward based on message quality indicators.
+    
+    Args:
+        node: Current dialogue node
+        conversation_history: Full conversation history
+        
+    Returns:
+        Reward score (higher is better)
+    """
+    message = node.message.lower()
+    reward = 0.0
+    
+    # Positive indicators (good responses)
+    positive_keywords = [
+        "帮助", "解决", "明白", "理解", "感谢", 
+        "很好", "专业", "详细", "清楚", "满意",
+
+    ]
+    
+    # Negative indicators (poor responses)
+    negative_keywords = [
+        "不知道", "不清楚", "不确定", "可能", "也许",
+        "不行", "没办法", "不管", "随便", 
+    ]
+    
+    # Count positive keywords
+    for keyword in positive_keywords:
+        if keyword in message:
+            reward += 1.0
+    
+    # Penalize negative keywords
+    for keyword in negative_keywords:
+        if keyword in message:
+            reward -= 0.5
+    
+    # Reward for appropriate length
+    word_count = len(message)
+    if 10 <= word_count <= 50:
+        reward += 0.5
+    elif word_count > 50:
+        reward += 0.3  # Slightly less reward for very long messages
+    elif word_count < 5:
+        reward -= 0.3  # Penalize very short messages
+    
+    # Reward for conversation depth (encourage longer dialogues)
+    if node.depth > 0:
+        reward += 0.1 * min(node.depth, 5)  # Cap at depth 5
+    
+    # Role-specific rewardsq
+    if node.role == "assistant":
+        # Reward helpful assistant responses
+        if any(word in message for word in ["我", "帮", "为您", "可以"]):
+            reward += 0.3
+    
+    return max(reward, 0.0)  # Ensure non-negative
+
 def ending_phrase_reward_function(
     node: DialogueNode,
     context: Optional[str] = None,
