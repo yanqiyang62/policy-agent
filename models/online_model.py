@@ -27,6 +27,7 @@ class OnlineModel(TrainableModel):
         pad_token_id: Optional[int] = None,
         temperature: float = 1.0,
         top_p: float = 1.0,
+        max_forward_batch_size: Optional[int] = None,
         **kwargs: Any,
     ):
         """Initialize online model
@@ -46,6 +47,7 @@ class OnlineModel(TrainableModel):
         self.pad_token_id = (
             pad_token_id or tokenizer.pad_token_id or tokenizer.eos_token_id
         )
+        self.max_forward_batch_size = max_forward_batch_size
 
         # DeepSpeed related attributes
         self.deepspeed_engine = None
@@ -79,6 +81,7 @@ class OnlineModel(TrainableModel):
         temperature: float = 1.0,
         top_p: float = 1.0,
         return_logprobs: bool = True,
+        enable_thinking: bool = False,
         **kwargs: Any,
     ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate response
@@ -89,13 +92,14 @@ class OnlineModel(TrainableModel):
             temperature: Sampling temperature
             top_p: Top-p parameter
             return_logprobs: Whether to return logprobs
+            enable_thinking: Whether to enable thinking mode in chat template
             **kwargs: Other parameters
 
         Returns:
             List of (Generated text, logprobs tensor or None) tuples
         """
         # Build input text
-        input_text = self._format_conversation(conversation_history)
+        input_text = self._format_conversation(conversation_history, enable_thinking=enable_thinking)
 
         # Encode input
         inputs = self.tokenizer(
@@ -184,17 +188,83 @@ class OnlineModel(TrainableModel):
         attention_mask: Optional[torch.Tensor],
         labels: Optional[torch.Tensor],
         return_completion_masks: bool = False,
+        max_forward_batch_size: Optional[int] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """Get label token logprobs for training
+        """Get label token logprobs for training with memory-efficient batch processing
         Args:
             input_ids: Input token ids
             attention_mask: Attention mask
             labels: Labels (target sequence for loss calculation)
             return_completion_masks: Whether to return completion masks
+            max_forward_batch_size: Maximum batch size for forward pass to control memory usage
 
         Returns:
             logprobs tensor, or (logprobs, completion_masks) if return_completion_masks=True
         """
+        batch_size = input_ids.size(0)
+        
+        # Set default max_forward_batch_size if not provided
+        if max_forward_batch_size is None:
+            max_forward_batch_size = self.max_forward_batch_size
+            
+        if max_forward_batch_size is None:
+            # Use a conservative default based on sequence length
+            seq_len = input_ids.size(1)
+            if seq_len > 8192:
+                max_forward_batch_size = 8  # Very long sequences
+            elif seq_len > 4096:
+                max_forward_batch_size = 16  # Long sequences
+            else:
+                max_forward_batch_size = 32  # Normal sequences
+        
+        # If batch is small enough, process normally
+        if batch_size <= max_forward_batch_size:
+            return self._get_logprobs_single_batch(
+                input_ids, attention_mask, labels, return_completion_masks
+            )
+        
+        # Process in chunks for large batches
+        all_token_logprobs = []
+        all_completion_masks = [] if return_completion_masks else None
+        
+        for start_idx in range(0, batch_size, max_forward_batch_size):
+            end_idx = min(start_idx + max_forward_batch_size, batch_size)
+            
+            # Extract chunk
+            chunk_input_ids = input_ids[start_idx:end_idx]
+            chunk_attention_mask = attention_mask[start_idx:end_idx] if attention_mask is not None else None
+            chunk_labels = labels[start_idx:end_idx] if labels is not None else None
+            
+            # Process chunk
+            if return_completion_masks:
+                chunk_logprobs, chunk_masks = self._get_logprobs_single_batch(
+                    chunk_input_ids, chunk_attention_mask, chunk_labels, return_completion_masks=True
+                )
+                all_completion_masks.append(chunk_masks)
+            else:
+                chunk_logprobs = self._get_logprobs_single_batch(
+                    chunk_input_ids, chunk_attention_mask, chunk_labels, return_completion_masks=False
+                )
+            
+            all_token_logprobs.append(chunk_logprobs)
+        
+        # Concatenate results
+        token_logprobs = torch.cat(all_token_logprobs, dim=0)
+        
+        if return_completion_masks:
+            completion_masks = torch.cat(all_completion_masks, dim=0)
+            return token_logprobs, completion_masks
+        else:
+            return token_logprobs
+
+    def _get_logprobs_single_batch(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        labels: Optional[torch.Tensor],
+        return_completion_masks: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Process a single batch for logprobs calculation (internal method)"""
         # Forward pass to get logits
         outputs = self.forward(
             input_ids=input_ids, attention_mask=attention_mask, use_cache=False
@@ -202,7 +272,6 @@ class OnlineModel(TrainableModel):
 
         # Calculate logprobs
         logits = outputs.logits
-
 
         shift_logits = logits[..., :-1, :]
         shift_labels = labels[..., 1:]
@@ -264,8 +333,12 @@ class OnlineModel(TrainableModel):
                 "DeepSpeed not enabled, optimizer step must be handled externally"
             )
 
-    def _format_conversation(self, conversation_history: List[Dict[str, str]]) -> str:
+    def _format_conversation(self, conversation_history: List[Dict[str, str]], enable_thinking: bool = False) -> str:
         """Format conversation history into a single text string.
+
+        Args:
+            conversation_history: List of conversation turns
+            enable_thinking: Whether to enable thinking mode in chat template
 
         Supports optional 'system' role turns by prepending them as context lines
         if tokenizer template is unavailable.
@@ -281,26 +354,10 @@ class OnlineModel(TrainableModel):
 
         if hasattr(self.tokenizer, "apply_chat_template"):
             return self.tokenizer.apply_chat_template(
-                history, tokenize=False, add_generation_prompt=True
+                history, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
             )
         else:
-            formatted_text = ""
-            # Render system messages first as context
-            for turn in history:
-                role = turn["role"]
-                content = turn["content"]
-                if role == "system":
-                    formatted_text += f"System: {content}\n"
-            # Then user/assistant alternating messages
-            for turn in history:
-                role = turn["role"]
-                content = turn["content"]
-                if role == "user":
-                    formatted_text += f"Human: {content}\n"
-                elif role == "assistant":
-                    formatted_text += f"Assistant: {content}\n"
-            formatted_text += "Assistant: "
-            return formatted_text
+            raise ValueError("Tokenizer does not support chat template")
 
     def _compute_logprobs(
         self, scores: List[torch.Tensor], generated_tokens: torch.Tensor

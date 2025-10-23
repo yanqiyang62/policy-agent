@@ -208,7 +208,7 @@ class DialogueNode:
     def visualize_tree(self, prefix: str = "", is_last: bool = True):
         """Visualize the conversation tree structure."""
         connector = "└── " if is_last else "├── "
-        print(prefix + connector + f"[o] {self.role}: {self.message} (depth={self.depth})")
+        print(prefix + connector + f"[o] {self.role}: {self.message[:30]}... (depth={self.depth})")
 
         new_prefix = prefix + ("    " if is_last else "│   ")
         for i, child in enumerate(self.children):
