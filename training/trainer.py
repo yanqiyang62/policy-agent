@@ -275,6 +275,7 @@ class GRPOTrainer:
         world_size: int = 1,  # Add world_size parameter
         console_logger: Optional[ConsoleLogger] = None,  # Add console_logger parameter
         rollout_use_vllm: bool = False,
+        enable_thinking: bool = False,
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -324,6 +325,7 @@ class GRPOTrainer:
         self.rank = rank
         self.world_size = world_size
         self.rollout_use_vllm = rollout_use_vllm
+        self.enable_thinking = enable_thinking
         # Use provided console logger or create a new one
         if console_logger is not None:
             self.console_logger = console_logger
@@ -843,7 +845,7 @@ class GRPOTrainer:
         deepspeed.get_accelerator().empty_cache()
         if dist.is_initialized():
             dist.barrier()
-
+            
     def _train_epoch(
         self,
         train_root_nodes: List[DialogueNode],
@@ -863,13 +865,10 @@ class GRPOTrainer:
         epoch_policy_losses = []
 
         # Process training data in batches
-        num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
         random.shuffle(train_root_nodes)
-
-
-
-
+        num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
         # clear train_root_nodes children
+        train_nodes = []
         for root_node in train_root_nodes:
             stack = [root_node]
             while stack:
@@ -878,25 +877,10 @@ class GRPOTrainer:
                 current.children = [child for child in current.children if not child.is_gen]
                 # Add remaining children to stack for processing
                 stack.extend(current.children)
-
-        # collect current turn nodes
-        # make sure the real batch_size is fixed
-        current_turn_nodes = []
-        for root_node in train_root_nodes:
-            
-            current_node = root_node
-            for _ in range(root_node.count_descendants()):
-                assert current_node.count_paths() == 1, f"current_node path is bigger than 1, current_node.count_paths(): {current_node.count_paths()}"
-                current_node = current_node.children[0]
-            if not current_node.children:
-                current_turn_nodes.append(current_node)
-            assert current_node.role == 'user', f"current user node is not user, current_node.role: {current_node.role}"
-
-        assert len(current_turn_nodes) == len(train_root_nodes), f"current_turn_nodes: {len(current_turn_nodes)}, train_root_nodes: {len(train_root_nodes)}"
-
-        # Log current_turn_nodes depth statistics (rank 0 only)
+            train_nodes.extend(root_node.get_leaf_nodes())
+                # Log current_turn_nodes depth statistics (rank 0 only)
         if self.rank == 0:
-            depths = [node.depth for node in current_turn_nodes]
+            depths = [node.depth for node in train_nodes]
             if depths:
                 avg_depth = float(np.mean(depths))
                 uniform = (min(depths) == max(depths))
@@ -909,7 +893,6 @@ class GRPOTrainer:
                         f"Current turn nodes depth avg={avg_depth:.2f}, min={min(depths)}, max={max(depths)}"
                     )
 
-        
 
 
         if self.rank == 0:
@@ -919,8 +902,8 @@ class GRPOTrainer:
 
         for batch_idx in progress_bar:
             start_idx = batch_idx * batch_size
-            end_idx = min(start_idx + batch_size, len(current_turn_nodes))
-            batch_root_nodes = current_turn_nodes[start_idx:end_idx]
+            end_idx = min(start_idx + batch_size, len(train_nodes))
+            batch_root_nodes = train_nodes[start_idx:end_idx]
 
             # if rollout_use_vllm, gather all batch_root_nodes to rank 0, do rollout, then scatter results
             if self.rollout_use_vllm:
@@ -985,6 +968,7 @@ class GRPOTrainer:
                         num_turns=num_turns,
                         responses_per_turn=responses_per_turn,
                         reward_function=self.reward_function,
+                        enable_thinking=self.enable_thinking,
                         **kwargs,
                     )
                     
@@ -1012,6 +996,7 @@ class GRPOTrainer:
                     num_turns=num_turns,
                     responses_per_turn=responses_per_turn,
                     reward_function=self.reward_function,
+                    enable_thinking=self.enable_thinking,
                     **kwargs,
                 )
 
@@ -1045,11 +1030,9 @@ class GRPOTrainer:
 
             # Calculate rewards
             rewards = [item["reward"] for item in batch_data]
-            epoch_rewards.extend(rewards)
-            self.console_logger.debug(f"mean reward: {np.mean(rewards)}")
-            
+            epoch_rewards.extend(rewards)            
             # Prepare training batch
-            training_batch = self.data_collator(batch_data)
+            training_batch = self.data_collator(batch_data, enable_thinking=self.enable_thinking)
 
             # Move to GPU
             for key in training_batch:
@@ -1063,6 +1046,7 @@ class GRPOTrainer:
             old_logprobs = None
             completion_masks = None
             with torch.no_grad():
+                # due to purning in rollout, old_logprobs is obtained after rollout 
                 old_logprobs, completion_masks = self.policy_model.get_logprobs(
                     input_ids=training_batch["input_ids"],
                     attention_mask=training_batch["attention_mask"],

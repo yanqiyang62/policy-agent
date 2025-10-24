@@ -11,7 +11,6 @@ import sys
 import traceback
 from typing import Any, List, Optional, Tuple
 import datetime
-
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -87,6 +86,12 @@ def parse_args() -> argparse.Namespace:
         type=int, 
         default=4, 
         help="Batch size"
+    )
+    parser.add_argument(
+        "--max_forward_batch_size",
+        type=int,
+        default=None,
+        help="Maximum batch size for forward pass to control memory usage (default: auto-detect based on sequence length)"
     )
     parser.add_argument(
         "--learning_rate", 
@@ -246,6 +251,11 @@ def parse_args() -> argparse.Namespace:
         type=int, 
         default=512, 
         help="Maximum number of tokens for actor model"
+    )
+    parser.add_argument(
+        "--enable_thinking",
+        action="store_true",
+        help="Whether to enable thinking mode in chat template"
     )
     parser.add_argument(
         "--rollout_temperature", 
@@ -651,7 +661,8 @@ def load_policy_model(
     use_fp16: bool = False,
     use_bf16: bool = False,
     max_tokens: int = 512,
-    use_fp32_loss: bool = False,  # 添加新参数
+    use_fp32_loss: bool = False,
+    max_forward_batch_size: Optional[int] = None,
     console_logger: Optional[ConsoleLogger] = None,
 ) -> Tuple[OnlineModel, Any]:
     """Load policy model and tokenizer."""
@@ -672,7 +683,6 @@ def load_policy_model(
         "trust_remote_code": True,
         "torch_dtype": torch.bfloat16 if use_bf16 else torch.float16 if use_fp16 else torch.float32,
         "use_cache": False,
-        "attn_implementation": "flash_attention_2"
     }
     
     model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
@@ -692,6 +702,7 @@ def load_policy_model(
         tokenizer=tokenizer,
         device=device,
         max_new_tokens=max_tokens,
+        max_forward_batch_size=max_forward_batch_size,
     )
 
     return online_model, tokenizer
@@ -1007,7 +1018,8 @@ def setup_models_and_rollout(args: argparse.Namespace, device: torch.device,
         args.fp16, 
         args.bf16, 
         args.max_policy_tokens,
-        args.use_fp32_loss,  # 添加新参数
+        args.use_fp32_loss,
+        args.max_forward_batch_size,
         console_logger,
     )
 
@@ -1021,7 +1033,8 @@ def setup_models_and_rollout(args: argparse.Namespace, device: torch.device,
             args.fp16, 
             args.bf16, 
             args.max_policy_tokens,
-            args.use_fp32_loss,  # 添加新参数
+            args.use_fp32_loss,
+            args.max_forward_batch_size,
             console_logger,
         )
         reference_model.eval()  # Reference model always in evaluation mode
@@ -1229,6 +1242,7 @@ def create_trainer(args: argparse.Namespace, policy_model, rollout, reward_udf, 
             logger_type=args.log_type,
             tensorboard_log_dir=args.tensorboard_log_dir,
             rollout_use_vllm=args.rollout_use_vllm,
+            enable_thinking=args.enable_thinking,
             vllm_client=vllm_client,
         )
     
@@ -1338,7 +1352,7 @@ def main():
                 num_epochs=args.num_epochs,
                 num_turns=args.num_turns,
                 responses_per_turn=args.responses_per_turn,
-                batch_size=args.batch_size,
+                batch_size=args.batch_size, 
                 eval_root_nodes=eval_root_nodes,
                 kl_coef=args.kl_coef,
                 clip_coef=args.clip_coef,

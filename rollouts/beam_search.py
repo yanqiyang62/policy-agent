@@ -66,7 +66,8 @@ class BeamSearchRollout(BaseRollout):
         root_node: DialogueNode,
         num_turns: int = 3,
         responses_per_turn: int = 2,
-        is_gen: bool = False,
+        is_gen: bool = True,
+        enable_thinking: bool = False,
         **kwargs: Any,
     ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
         """Perform beam search rollout.
@@ -103,11 +104,15 @@ class BeamSearchRollout(BaseRollout):
 
         # Initialize beam with root node
         current_beam = [root_node]
-
+        # keep next role is assistant when num_turns is odd
+        if root_node.role == "assistant" and num_turns%2 == 0:
+            num_turns += 1
+        elif root_node.role == "user" and num_turns%2 > 0:
+            num_turns += 1
         # Perform beam search for specified number of turns
         for turn in range(num_turns):
             current_beam = self._expand_beam(
-                current_beam, responses_per_turn=responses_per_turn, is_gen=is_gen, **kwargs
+                current_beam, responses_per_turn=responses_per_turn, enable_thinking=enable_thinking, is_gen=is_gen, **kwargs
             )
 
             # Early termination if all nodes are terminal
@@ -148,13 +153,14 @@ class BeamSearchRollout(BaseRollout):
         return root_node, first_branch_histories
 
     def _expand_beam(
-        self, beam: List[DialogueNode], responses_per_turn: int = 2, **gen_kwargs: Any
+        self, beam: List[DialogueNode], responses_per_turn: int = 2, enable_thinking: bool = False, **gen_kwargs: Any
     ) -> List[DialogueNode]:
         """Expand current beam and select top candidates for next beam.
 
         Args:
             beam: Current beam of nodes
             responses_per_turn: Responses to generate per node
+            enable_thinking: Whether to enable thinking mode in chat template
             **gen_kwargs: Generation parameters
 
         Returns:
@@ -176,24 +182,25 @@ class BeamSearchRollout(BaseRollout):
                 node,
                 num_responses=responses_per_turn,
                 sampling=rollout_sampling,
+                enable_thinking=enable_thinking,
                 **gen_kwargs,
             )
 
             # Add children as candidates
             for child in children:
                 # Only compute scores when a score_function is provided
-                if self.score_function is not None:
+                if self.score_function is not None and children[0].role == "assistant":
                     child.score = self.score_function(child)
                 candidates.append(child)
 
             # If no children were generated, keep the parent
             if not children:
-                if self.score_function is not None:
+                if self.score_function is not None and node.role == "assistant":
                     node.score = self.score_function(node)
                 candidates.append(node)
 
         # Select next beam
-        if self.score_function is None:
+        if self.score_function is None :
             # Fallback: BFS-like traversal (no ranking). Optionally cap by beam_width to avoid explosion.
             return candidates[: self.beam_width] if self.beam_width else candidates
         else:

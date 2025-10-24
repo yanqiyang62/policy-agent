@@ -157,6 +157,7 @@ class BaseRollout(ABC):
         model: Optional[ModelInterface] = None,
         num_responses: int = 1,
         sampling: bool = False,
+        enable_thinking: bool = False,
         **gen_kwargs: Any,
     ) -> List[Tuple[str, Optional[torch.Tensor]]]:
         """Generate multiple responses for a conversation.
@@ -166,12 +167,13 @@ class BaseRollout(ABC):
             model: Model to use (defaults to actor_model)
             num_responses: Number of responses to generate
             sampling: Whether to generate multiple responses (True) or just one (False)
+            enable_thinking: Whether to enable thinking mode in chat template
             **gen_kwargs: Override generation config
 
         Returns:
             List of (response_text, logprobs) tuples
         """
-        config = {**self.default_gen_config, **gen_kwargs}
+        config = {**self.default_gen_config, "enable_thinking": enable_thinking, **gen_kwargs}
 
         responses = []
 
@@ -196,6 +198,7 @@ class BaseRollout(ABC):
         model: Optional[ModelInterface] = None,
         sampling: bool = False,
         is_gen: bool = True,
+        enable_thinking: bool = False,
         **gen_kwargs: Any,
     ) -> List[DialogueNode]:
         """Expand a node by generating child responses.
@@ -258,6 +261,7 @@ class BaseRollout(ABC):
             model=model_to_use,
             num_responses=num_responses,
             sampling=sampling,
+            enable_thinking=enable_thinking,
             **gen_kwargs,
         )
 

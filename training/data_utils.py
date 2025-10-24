@@ -35,7 +35,8 @@ class RolloutDataCollator:
     
     def __call__(
         self,
-        batch: List[Dict[str, Any]]
+        batch: List[Dict[str, Any]],
+        enable_thinking: bool = False
     ) -> Dict[str, torch.Tensor]:
         """Collate batch data
         
@@ -46,6 +47,7 @@ class RolloutDataCollator:
                 - reward: Reward value
                 - group_id: Group ID
                 - old_logprobs: Old policy logprobs (optional)
+            enable_thinking: Whether to enable thinking mode in chat template
                 
         Returns:
             Collated batch dictionary
@@ -62,7 +64,7 @@ class RolloutDataCollator:
             response = item["response"]
             
             # Format conversation
-            input_text = self._format_conversation(history)
+            input_text = self._format_conversation(history, enable_thinking=enable_thinking)
             full_text = input_text + response
             
             input_texts.append(input_text)
@@ -101,7 +103,7 @@ class RolloutDataCollator:
         formatted_prompts = []
         old_logprobs_list = []
         for item in batch:
-            formatted_prompt = self._format_conversation(item["conversation_history"])
+            formatted_prompt = self._format_conversation(item["conversation_history"], enable_thinking=enable_thinking)
             formatted_prompts.append(formatted_prompt)
             old_logprobs_list.append(item.get("old_logprobs"))
         
@@ -131,8 +133,12 @@ class RolloutDataCollator:
         
         return result
     
-    def _format_conversation(self, conversation_history: List[Dict[str, str]]) -> str:
+    def _format_conversation(self, conversation_history: List[Dict[str, str]], enable_thinking: bool = False) -> str:
         """Format conversation history into a text prompt for tokenization.
+        
+        Args:
+            conversation_history: List of conversation turns
+            enable_thinking: Whether to enable thinking mode in chat template
         
         Supports 'system' role by rendering it as a context prefix if tokenizer
         does not provide a chat template.
@@ -142,7 +148,8 @@ class RolloutDataCollator:
                 return self.tokenizer.apply_chat_template(
                     conversation_history,
                     tokenize=False,
-                    add_generation_prompt=True
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking
                 )
             except Exception:
                 pass
@@ -224,11 +231,9 @@ def parse_rollout_data(
     for group_id, updated_root in enumerate(updated_root_nodes):
         # Collect first assistant responses (children of root) and attach propagated rewards
         first_assistant_nodes = [child for child in (updated_root.children or []) if child.role == "assistant"]
-        
         # Fallback: if no assistant child exists, skip this root
         if not first_assistant_nodes:
             continue
-        
         for first_reply_node in first_assistant_nodes:
             # Conversation up to and including the first assistant reply.
             # Use assistant-oriented system messages for policy training.
@@ -393,7 +398,8 @@ def prepare_reference_logprobs(
     batch_data: List[Dict[str, Any]],
     reference_model: Any,
     tokenizer: PreTrainedTokenizer,
-    max_length: int = 512
+    max_length: int = 512,
+    enable_thinking: bool = False
 ) -> List[Dict[str, Any]]:
     """Calculate logprobs using reference model
     
@@ -402,6 +408,7 @@ def prepare_reference_logprobs(
         reference_model: Reference model
         tokenizer: Tokenizer
         max_length: Maximum length
+        enable_thinking: Whether to enable thinking mode in chat template
         
     Returns:
         Batch data enhanced with reference logprobs
@@ -413,7 +420,7 @@ def prepare_reference_logprobs(
         response = item["response"]
         
         # Format input
-        input_text = RolloutDataCollator(tokenizer)._format_conversation(conversation_history)
+        input_text = RolloutDataCollator(tokenizer)._format_conversation(conversation_history, enable_thinking=enable_thinking)
         full_text = input_text + response
         
         # Encode
