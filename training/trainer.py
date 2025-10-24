@@ -962,6 +962,7 @@ class GRPOTrainer:
                 # rollout
                 if self.rank == leader_rank:
                     # Execute rollout on all combined root nodes
+                    
                     updated_root_nodes = execute_rollout_batch(
                         rollout=self.rollout,
                         root_nodes=combined_root_nodes,
@@ -1150,7 +1151,7 @@ class GRPOTrainer:
         policy_count_local = float(len(epoch_policy_losses))
         kl_sum_local = float(np.sum(epoch_kl_losses)) if len(epoch_kl_losses) > 0 else 0.0
         kl_count_local = float(len(epoch_kl_losses))
-        num_samples_local = float(len(current_turn_nodes))
+        num_samples_local = float(len(train_nodes))
 
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             device = self.policy_model.device if torch.cuda.is_available() else torch.device("cpu")

@@ -24,6 +24,9 @@ class OpenAIModel(ReadOnlyModel):
         timeout: float = 30.0,
         max_retries: int = 3,
         async_mode: bool = False,
+        channel: str = "doubao",
+        doubao_version: str = "1.6-thinking",
+
         **kwargs: Any,
     ):
         """Initialize OpenAI model
@@ -46,6 +49,8 @@ class OpenAIModel(ReadOnlyModel):
         self.timeout = timeout
         self.max_retries = max_retries
         self.async_mode = async_mode
+        self.channel = channel
+        self.doubao_version = doubao_version
 
         # Initialize client
         client_kwargs = {"timeout": timeout}
@@ -95,6 +100,19 @@ class OpenAIModel(ReadOnlyModel):
         Returns:
             List of (生成的文本, None) tuples - OpenAI API不返回logprobs
         """
+        enable_thinking = False
+        if self.channel == "doubao":
+            enable_thinking = kwargs.get("enable_thinking", False)
+            kwargs.pop("enable_thinking", None)
+            if self.doubao_version == "1.6":
+                if enable_thinking:
+                    kwargs["reasoning_effort"] = "high"
+                else:
+                    kwargs["reasoning_effort"] = "minimal"
+
+            elif self.doubao_version == "1.6-thinking":
+                # TODO: Implement swithc thinking mode for Doubao seed 1.6-thinking
+                pass# print("Doubao seed 1.6-thinking can't shut down thinking mode")
 
         # sampling mode, generate num_responses responses
         num_responses = kwargs.get("num_responses", 1)

@@ -28,6 +28,45 @@ pip install -r requirements.txt
 
 ## 🎯 快速开始
 
+
+
+###rollout模式
+
+- **作用**：在训练前为每个对话起点生成多候选回复/对话树，常用 `beam_search`，再据此计算奖励并进行 GRPO 更新。
+- **两种运行形态**：
+  - 同进程模式（默认）：训练进程内直接生成。
+  - 分离模式（vLLM 服务）：推理由独立的 vLLM 服务承担，训练端通过 HTTP 调用，适合多卡/异构或远端推理，加速 rollouts。
+
+**分离模式使用说明（必须先启动 vLLM 服务）**
+
+1) 启动 vLLM 服务（任选其一脚本）：
+
+- `scripts/start_vllm_server4rollout.sh`（单卡示例，端口默认 `8887`）
+- `scripts/start_vllm_server4rollout_tp2.sh`（多卡张量并行示例）
+- `scripts/start_vllm_server4rollout_14B.sh`（14B 模型示例）
+
+示例：
+
+```bash
+bash scripts/start_vllm_server4rollout.sh
+```
+
+提示：请确保 vLLM 中加载的模型路径与训练使用的策略模型一致，这样训练过程中才能进行参数热更新并获得更稳定的 KL 约束行为。
+
+2) 训练端开启 vLLM rollouts：
+
+```bash
+python train_grpo.py \
+  --policy_model_name "/data6/models/Qwen3-1.7B-nothink" \
+  --rollout_use_vllm \
+  --rollout_vllm_base_url "http://localhost:8887" \
+  # 其他训练参数...
+```
+
+如果 vLLM 服务在远端主机，请将 `--rollout_vllm_base_url` 改为远端地址，例如：`http://10.150.104.32:8887`。
+
+
+
 ### 基本使用示例
 
 ```python

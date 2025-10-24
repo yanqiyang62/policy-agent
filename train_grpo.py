@@ -1375,6 +1375,13 @@ def main():
 
     # Save training results (only on rank 0)
     if rank == 0:
+        # Normalize best_reward key for curriculum mode
+        if 'best_reward' not in training_results:
+            curriculum_stats = training_results.get('curriculum_stats', {})
+            if isinstance(curriculum_stats, dict):
+                training_results['best_reward'] = float(curriculum_stats.get('overall_best_reward', 0.0))
+            else:
+                training_results['best_reward'] = 0.0
         results_path = os.path.join(args.output_dir, "training_results.json")
         with open(results_path, "w") as f:
             # Convert tensors to serializable format

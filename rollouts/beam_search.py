@@ -68,6 +68,7 @@ class BeamSearchRollout(BaseRollout):
         responses_per_turn: int = 2,
         is_gen: bool = True,
         enable_thinking: bool = False,
+        return_last_user: bool = False,
         **kwargs: Any,
     ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
         """Perform beam search rollout.
@@ -104,11 +105,12 @@ class BeamSearchRollout(BaseRollout):
 
         # Initialize beam with root node
         current_beam = [root_node]
-        # keep next role is assistant when num_turns is odd
-        if root_node.role == "assistant" and num_turns%2 == 0:
-            num_turns += 1
-        elif root_node.role == "user" and num_turns%2 > 0:
-            num_turns += 1
+        if not return_last_user:
+            # keep next role is assistant when num_turns is odd
+            if root_node.role == "assistant" and num_turns%2 != 0:
+                num_turns += 1
+            elif root_node.role == "user" and num_turns%2 == 0:
+                num_turns += 1
         # Perform beam search for specified number of turns
         for turn in range(num_turns):
             current_beam = self._expand_beam(

@@ -430,6 +430,7 @@ class ProgressiveCurriculumTrainer:
                     num_turns=num_turns,
                     responses_per_turn=responses_per_turn,
                     is_gen=False,
+                    return_last_user=True,
                 )
                 
                 # Get the leaf nodes as starting points for next round

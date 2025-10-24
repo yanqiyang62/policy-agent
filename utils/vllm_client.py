@@ -87,6 +87,44 @@ class VLLMClient:
         self.check_server(connection_timeout)
 
 
+        # Detect vLLM version and whether it supports 'enable_thinking'
+        self.vllm_version_str = "unknown"
+        self.vllm_supports_thinking = False
+        try:
+            import vllm as _vllm_mod  # type: ignore
+            _version_str = getattr(_vllm_mod, "__version__", None)
+            if _version_str is None:
+                try:
+                    from importlib.metadata import version as _pkg_version  # type: ignore
+                    _version_str = _pkg_version("vllm")
+                except Exception:
+                    _version_str = None
+            self.vllm_version_str = _version_str or "unknown"
+            if _version_str is not None:
+                try:
+                    from packaging.version import Version as _Version  # type: ignore
+                    self.vllm_supports_thinking = _Version(_version_str) >= _Version("0.9.0")
+                except Exception:
+                    # Fallback naive comparison if packaging is unavailable
+                    def _to_tuple(v):
+                        parts = []
+                        for p in str(v).split("."):
+                            num = ""
+                            for ch in p:
+                                if ch.isdigit():
+                                    num += ch
+                                else:
+                                    break
+                            parts.append(int(num) if num != "" else 0)
+                        while len(parts) < 3:
+                            parts.append(0)
+                        return tuple(parts[:3])
+                    self.vllm_supports_thinking = _to_tuple(_version_str) >= (0, 9, 0)
+        except Exception:
+            # If version detection fails, conservatively disable the flag
+            self.vllm_supports_thinking = False
+
+
 
     def check_server(self, total_timeout: float = 0.0, retry_interval: float = 2.0):
         """Check server availability with retries on failure"""
@@ -201,7 +239,8 @@ class VLLMClient:
         min_p: float = 0.0,
         max_tokens: int = 16,
         guided_decoding_regex: Optional[str] = None,
-        generation_kwargs: Optional[dict] = None,
+        generation_kwargs: Optional[dict] = {},
+        enable_thinking: bool = False,
     ) -> List[List[int]]:
         """Generate completions using VLLM server
 
@@ -222,7 +261,21 @@ class VLLMClient:
             List of lists of token IDs representing completions
         """
         url = f"{self.base_url}/generate/"
-
+        # Work on a copy to avoid mutating caller's dict/default
+        generation_kwargs = dict(generation_kwargs or {})
+        # For vLLM < 0.9, do not send 'enable_thinking' at all
+        if not getattr(self, "vllm_supports_thinking", False):
+            if "enable_thinking" in generation_kwargs:
+                generation_kwargs.pop("enable_thinking", None)
+            if enable_thinking:
+                logger.warning(
+                    "'enable_thinking' requested but vLLM %s does not support it; ignoring.",
+                    getattr(self, "vllm_version_str", "unknown"),
+                )
+        else:
+            if enable_thinking:
+                generation_kwargs["enable_thinking"] = True
+        
         def pil_to_base64(image):
             buffer = BytesIO()
             image.save(buffer, format="PNG")
