@@ -172,7 +172,7 @@ class BeamSearchRollout(BaseRollout):
 
         # sampling mode, generate num_responses responses
         rollout_sampling = self.rollout_sampling
-
+        # TODO: In fauture, we can use vllm to get all expanded nodes at once using batch generation not one by one
         for node in beam:
             # Skip terminal nodes
             if node.is_terminal:

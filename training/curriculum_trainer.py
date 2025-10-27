@@ -274,6 +274,7 @@ class ProgressiveCurriculumTrainer:
                     current_root_nodes=current_root_nodes,
                     round_idx=round_idx,
                     num_turns=2,
+                    # TODO Take it as a parameter for args
                     responses_per_turn=1
                 )
 

@@ -273,8 +273,15 @@ class VLLMClient:
                     getattr(self, "vllm_version_str", "unknown"),
                 )
         else:
+            # TODO: using chat_template_kwargs and extra_body to support enable_thinking not generate_kwargs
             if enable_thinking:
-                generation_kwargs["enable_thinking"] = True
+                generation_kwargs["chat_template_kwargs"] = {
+                    "chat_template_kwargs": {"enable_thinking": True}
+                }
+            else:
+                generation_kwargs["chat_template_kwargs"] = {
+                    "chat_template_kwargs": {"enable_thinking": False}
+                }
         
         def pil_to_base64(image):
             buffer = BytesIO()
@@ -283,6 +290,7 @@ class VLLMClient:
             return base64.b64encode(img_bytes).decode("utf-8")
 
         # Convert PIL images to base64 strings
+        # TODO: remove this if not using images
         images = [pil_to_base64(img) for img in images] if images else None
 
         response = self.session.post(
@@ -297,8 +305,8 @@ class VLLMClient:
                 "top_k": top_k,
                 "min_p": min_p,
                 "max_tokens": max_tokens,
-                "guided_decoding_regex": guided_decoding_regex,
-                "generation_kwargs": generation_kwargs or {},
+                "extra_body": generation_kwargs,
+                
             },
         )
         if response.status_code == 200:
