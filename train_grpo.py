@@ -1394,7 +1394,12 @@ def main():
             json.dump(serializable_results, f, indent=2)
 
         console_logger.info(f"\nTraining completed!")
-        console_logger.info(f"Best reward: {training_results['best_reward']:.4f}")
+        if args.enable_curriculum:
+            best_rewards = [i['best_reward'] for i in training_results['round_metrics']]
+            console_logger.info(f"Last Round Best Reward: {best_rewards[-1]:.4f}")
+            console_logger.info(f"Overall Best Reward: {max(best_rewards):.4f}")
+        else:
+            console_logger.info(f"Best reward: {training_results['best_reward']:.4f}")
         console_logger.info(f"Total training time: {training_results['total_time']:.2f} seconds")
         console_logger.info(f"Results saved to: {args.output_dir}")
 
