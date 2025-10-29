@@ -1,5 +1,6 @@
 """Training data processing utilities"""
 
+import asyncio
 from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -178,6 +179,7 @@ def execute_rollout_batch(
     num_turns: int = 3,
     responses_per_turn: int = 2,
     reward_function: Optional[callable] = None,
+    use_async: bool = False,
     **rollout_kwargs: Any
 ) -> List[DialogueNode]:
     """Execute rollout on a batch of root nodes
@@ -188,11 +190,35 @@ def execute_rollout_batch(
         num_turns: Number of dialogue turns
         responses_per_turn: Number of responses per turn
         reward_function: Reward calculation function
+        use_async: Whether to use async rollout (if supported by rollout type)
         **rollout_kwargs: Additional rollout arguments
         
     Returns:
         List of updated root nodes after rollout
     """
+    if use_async and hasattr(rollout, 'rollout_async'):
+        # Use async rollout if supported
+        # Note: rollout_async internally handles concurrency for beam expansion,
+        # so we call it sequentially for each root_node to avoid double concurrency
+        return asyncio.run(_execute_rollout_batch_async(
+            rollout, root_nodes, num_turns, responses_per_turn, reward_function, **rollout_kwargs
+        ))
+    else:
+        # Use synchronous rollout
+        return _execute_rollout_batch_sync(
+            rollout, root_nodes, num_turns, responses_per_turn, reward_function, **rollout_kwargs
+        )
+
+
+def _execute_rollout_batch_sync(
+    rollout: BaseRollout,
+    root_nodes: List[DialogueNode],
+    num_turns: int = 3,
+    responses_per_turn: int = 2,
+    reward_function: Optional[callable] = None,
+    **rollout_kwargs: Any
+) -> List[DialogueNode]:
+    """Execute rollout synchronously on a batch of root nodes"""
     updated_root_nodes = []
     
     for root_node in root_nodes:
@@ -209,6 +235,46 @@ def execute_rollout_batch(
             compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
         
         updated_root_nodes.append(updated_root)
+    
+    return updated_root_nodes
+
+
+async def _execute_rollout_batch_async(
+    rollout: BaseRollout,
+    root_nodes: List[DialogueNode],
+    num_turns: int = 3,
+    responses_per_turn: int = 2,
+    reward_function: Optional[callable] = None,
+    **rollout_kwargs: Any
+) -> List[DialogueNode]:
+    """Execute rollout asynchronously on a batch of root nodes
+    
+    Note: rollout_async internally handles concurrency for beam expansion,
+    so we call it sequentially for each root_node to avoid double concurrency.
+    """
+    updated_root_nodes = []
+    
+    # Call rollout_async sequentially for each root_node
+    # The concurrency is handled inside rollout_async for beam expansion
+    for root_node in root_nodes:
+        try:
+            # Execute async rollout (which internally handles concurrency)
+            updated_root, conversation_histories = await rollout.rollout_async(
+                root_node=root_node,
+                num_turns=num_turns,
+                responses_per_turn=responses_per_turn,
+                **rollout_kwargs
+            )
+            
+            # Compute rewards bottom-up so we can propagate to the first assistant turn
+            if reward_function is not None:
+                compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
+            
+            updated_root_nodes.append(updated_root)
+        except Exception as e:
+            print(f"Warning: Failed to execute rollout for root node: {e}")
+            # Keep original node as fallback
+            updated_root_nodes.append(root_node)
     
     return updated_root_nodes
 

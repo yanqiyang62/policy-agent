@@ -258,6 +258,11 @@ def parse_args() -> argparse.Namespace:
         help="Whether to enable thinking mode in chat template"
     )
     parser.add_argument(
+        "--use_async_rollout",
+        action="store_true",
+        help="Whether to use async rollout for concurrent processing"
+    )
+    parser.add_argument(
         "--rollout_temperature", 
         type=float, 
         default=0.8, 
@@ -1243,6 +1248,7 @@ def create_trainer(args: argparse.Namespace, policy_model, rollout, reward_udf, 
             tensorboard_log_dir=args.tensorboard_log_dir,
             rollout_use_vllm=args.rollout_use_vllm,
             enable_thinking=args.enable_thinking,
+            use_async_rollout=args.use_async_rollout,
             vllm_client=vllm_client,
         )
     

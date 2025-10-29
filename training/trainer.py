@@ -276,6 +276,7 @@ class GRPOTrainer:
         console_logger: Optional[ConsoleLogger] = None,  # Add console_logger parameter
         rollout_use_vllm: bool = False,
         enable_thinking: bool = False,
+        use_async_rollout: bool = False,
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -326,6 +327,7 @@ class GRPOTrainer:
         self.world_size = world_size
         self.rollout_use_vllm = rollout_use_vllm
         self.enable_thinking = enable_thinking
+        self.use_async_rollout = use_async_rollout
         # Use provided console logger or create a new one
         if console_logger is not None:
             self.console_logger = console_logger
@@ -962,17 +964,26 @@ class GRPOTrainer:
                 # rollout
                 if self.rank == leader_rank:
                     # Execute rollout on all combined root nodes
-                    
+                    # log rollout start time, and rollout mode
+                    rollout_start_time = time.time()
+                    rollout_mode = "async" if self.use_async_rollout else "sync"
                     updated_root_nodes = execute_rollout_batch(
                         rollout=self.rollout,
                         root_nodes=combined_root_nodes,
                         num_turns=num_turns,
                         responses_per_turn=responses_per_turn,
                         reward_function=self.reward_function,
+                        use_async=self.use_async_rollout,
                         enable_thinking=self.enable_thinking,
                         **kwargs,
                     )
-                    
+                    # log rollout end time
+
+                    rollout_end_time = time.time()
+                    # log rollout numbers and time
+                    self.console_logger.info(f"Rollout {rollout_mode} time: {rollout_end_time - rollout_start_time:.2f} seconds")
+                    self.console_logger.info(f"Rollout {rollout_mode} node numbers: {len(combined_root_nodes)}, response_per_turn: {responses_per_turn}, num_turns: {num_turns}")
+
                     # Store the processed root nodes for scattering
                     processed_root_nodes = updated_root_nodes
                 else:

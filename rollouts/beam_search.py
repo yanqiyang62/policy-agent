@@ -8,6 +8,7 @@ Note:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base import BaseRollout, ModelInterface, TerminationCondition, MaxDepthTermination
@@ -154,6 +155,99 @@ class BeamSearchRollout(BaseRollout):
 
         return root_node, first_branch_histories
 
+    async def rollout_async(
+        self,
+        root_node: DialogueNode,
+        num_turns: int = 3,
+        responses_per_turn: int = 2,
+        is_gen: bool = True,
+        enable_thinking: bool = False,
+        return_last_user: bool = False,
+        **kwargs: Any,
+    ) -> Tuple[DialogueNode, List[List[Dict[str, str]]]]:
+        """Perform beam search rollout asynchronously with concurrent node expansion.
+
+        Args:
+            root_node: Starting dialogue node
+            num_turns: Number of dialogue turns to simulate
+            responses_per_turn: Number of responses to generate per node per turn
+            **kwargs: Additional parameters passed to generation
+
+        Returns:
+            Tuple of (root_node, first_branch_histories)
+        """
+        # Optionally relax max-depth termination to ensure we can realize the requested num_turns
+        # relative to the provided root depth. We temporarily raise MaxDepthTermination if needed
+        # and restore it after rollout.
+        original_max_depth = None
+        max_depth_condition: Optional[MaxDepthTermination] = None
+        for cond in self.termination_conditions:
+            if isinstance(cond, MaxDepthTermination):
+                max_depth_condition = cond
+                original_max_depth = cond.max_depth
+                break
+
+        if max_depth_condition is not None:
+            desired_depth = max(root_node.depth + num_turns, max_depth_condition.max_depth)
+            max_depth_condition.max_depth = desired_depth
+            if original_max_depth is not None and desired_depth > original_max_depth:
+                print(
+                    f"[BeamSearchRollout] Adjust MaxDepthTermination: "
+                    f"original={original_max_depth} -> effective={desired_depth} "
+                    f"(root_depth={root_node.depth}, num_turns={num_turns})"
+                )
+
+        # Initialize beam with root node
+        current_beam = [root_node]
+        if not return_last_user:
+            # keep next role is assistant when num_turns is odd
+            if root_node.role == "assistant" and num_turns%2 != 0:
+                num_turns += 1
+            elif root_node.role == "user" and num_turns%2 == 0:
+                num_turns += 1
+        # Perform beam search for specified number of turns
+        for turn in range(num_turns):
+            current_beam = await self._expand_beam_async(
+                current_beam, responses_per_turn=responses_per_turn, enable_thinking=enable_thinking, is_gen=is_gen, **kwargs
+            )
+
+            # Early termination if all nodes are terminal
+            if all(node.is_terminal for node in current_beam):
+                break
+
+        # Get conversation histories from first branching point
+        first_branch_histories = root_node.get_first_branch_histories(
+            max_width=self.beam_width
+        )
+
+        # Verify achieved depth vs requested turns
+        leaf_nodes = root_node.get_leaf_nodes()
+        achieved_max_depth = max([n.depth for n in leaf_nodes], default=root_node.depth)
+        achieved_turns = achieved_max_depth - root_node.depth
+        target_depth = root_node.depth + num_turns
+        effective_max_depth = (
+            max_depth_condition.max_depth if max_depth_condition is not None else None
+        )
+        if achieved_turns < num_turns:
+            print(
+                f"[BeamSearchRollout][WARN] Depth shortfall: requested num_turns={num_turns} "
+                f"(target_depth={target_depth}), achieved_turns={achieved_turns} "
+                f"(achieved_max_depth={achieved_max_depth}). "
+                f"original_max_depth={original_max_depth}, effective_max_depth={effective_max_depth}. "
+                f"Possible early termination by max_depth or custom rules."
+            )
+        else:
+            print(
+                f"[BeamSearchRollout] Depth OK: requested num_turns={num_turns}, "
+                f"achieved_turns={achieved_turns} (effective_max_depth={effective_max_depth})"
+            )
+
+        # Restore original max depth if it was modified
+        if max_depth_condition is not None and original_max_depth is not None:
+            max_depth_condition.max_depth = original_max_depth
+
+        return root_node, first_branch_histories
+
     def _expand_beam(
         self, beam: List[DialogueNode], responses_per_turn: int = 2, enable_thinking: bool = False, **gen_kwargs: Any
     ) -> List[DialogueNode]:
@@ -203,6 +297,86 @@ class BeamSearchRollout(BaseRollout):
 
         # Select next beam
         if self.score_function is None :
+            # Fallback: BFS-like traversal (no ranking). Optionally cap by beam_width to avoid explosion.
+            return candidates[: self.beam_width] if self.beam_width else candidates
+        else:
+            next_beam = self._select_beam(candidates, self.beam_width)
+            return next_beam
+
+    async def _expand_beam_async(
+        self, beam: List[DialogueNode], responses_per_turn: int = 2, enable_thinking: bool = False, **gen_kwargs: Any
+    ) -> List[DialogueNode]:
+        """Expand current beam and select top candidates for next beam using async concurrent processing.
+
+        Args:
+            beam: Current beam of nodes
+            responses_per_turn: Responses to generate per node
+            enable_thinking: Whether to enable thinking mode in chat template
+            **gen_kwargs: Generation parameters
+
+        Returns:
+            New beam of top-scoring nodes
+        """
+        candidates = []
+
+        # sampling mode, generate num_responses responses
+        rollout_sampling = self.rollout_sampling
+        
+        # Create async tasks for all non-terminal nodes
+        async_tasks = []
+        terminal_nodes = []
+        
+        for node in beam:
+            # Skip terminal nodes
+            if node.is_terminal:
+                terminal_nodes.append(node)
+                continue
+            
+            # Create async task for expanding this node
+            task = self.expand_node_async(
+                node,
+                num_responses=responses_per_turn,
+                sampling=rollout_sampling,
+                enable_thinking=enable_thinking,
+                **gen_kwargs,
+            )
+            async_tasks.append((node, task))
+
+        # Execute all expansions concurrently
+        if async_tasks:
+            # Wait for all async tasks to complete
+            results = await asyncio.gather(*[task for _, task in async_tasks], return_exceptions=True)
+            
+            # Process results
+            for (node, _), result in zip(async_tasks, results):
+                if isinstance(result, Exception):
+                    # Handle exception - keep the parent node if expansion failed
+                    print(f"Warning: Failed to expand node {node}: {result}")
+                    if self.score_function is not None and node.role == "assistant":
+                        node.score = self.score_function(node)
+                    candidates.append(node)
+                else:
+                    # result is a list of children
+                    children = result
+                    
+                    # Add children as candidates
+                    for child in children:
+                        # Only compute scores when a score_function is provided
+                        if self.score_function is not None and children[0].role == "assistant":
+                            child.score = self.score_function(child)
+                        candidates.append(child)
+
+                    # If no children were generated, keep the parent
+                    if not children:
+                        if self.score_function is not None and node.role == "assistant":
+                            node.score = self.score_function(node)
+                        candidates.append(node)
+
+        # Add terminal nodes to candidates
+        candidates.extend(terminal_nodes)
+
+        # Select next beam
+        if self.score_function is None:
             # Fallback: BFS-like traversal (no ranking). Optionally cap by beam_width to avoid explosion.
             return candidates[: self.beam_width] if self.beam_width else candidates
         else:

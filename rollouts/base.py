@@ -1,5 +1,6 @@
 """Base rollout class for dialogue tree search."""
 
+import asyncio
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -191,6 +192,90 @@ class BaseRollout(ABC):
 
         return responses
 
+    async def generate_responses_async(
+        self,
+        conversation_history: List[Dict[str, str]],
+        model: Optional[ModelInterface] = None,
+        num_responses: int = 1,
+        sampling: bool = False,
+        enable_thinking: bool = False,
+        **gen_kwargs: Any,
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
+        """Generate multiple responses for a conversation asynchronously.
+
+        Args:
+            conversation_history: Current conversation
+            model: Model to use (defaults to actor_model)
+            num_responses: Number of responses to generate
+            sampling: Whether to generate multiple responses (True) or just one (False)
+            enable_thinking: Whether to enable thinking mode in chat template
+            **gen_kwargs: Override generation config
+
+        Returns:
+            List of (response_text, logprobs) tuples
+        """
+        config = {**self.default_gen_config, "enable_thinking": enable_thinking, **gen_kwargs}
+
+        responses = []
+
+        generate_iteration = 1 if sampling else num_responses
+
+        # Create async tasks for all generation requests
+        async_tasks = []
+        
+        for _ in range(generate_iteration):
+            if not sampling:
+                # non-sampling mode, generate 1 response
+                task = self._generate_single_response_async(model, conversation_history, **config)
+            else:
+                # sampling mode, generate num_responses responses
+                task = self._generate_multiple_responses_async(model, conversation_history, num_responses=num_responses, **config)
+            
+            async_tasks.append(task)
+
+        # Execute all generation tasks concurrently
+        results = await asyncio.gather(*async_tasks, return_exceptions=True)
+        
+        # Process results
+        for result in results:
+            if isinstance(result, Exception):
+                print(f"Warning: Failed to generate response: {result}")
+                # Add empty response as fallback
+                responses.append(("", None))
+            else:
+                responses.extend(result)
+
+        return responses
+
+    async def _generate_single_response_async(
+        self, 
+        model: Optional[ModelInterface], 
+        conversation_history: List[Dict[str, str]], 
+        **config: Any
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
+        """Generate a single response asynchronously."""
+        # Run the synchronous method in a thread pool to avoid blocking
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            None, 
+            lambda: model.generate_response(conversation_history, **config)
+        )
+
+    async def _generate_multiple_responses_async(
+        self, 
+        model: Optional[ModelInterface], 
+        conversation_history: List[Dict[str, str]], 
+        num_responses: int,
+        **config: Any
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
+        """Generate multiple responses asynchronously."""
+        # Run the synchronous method in a thread pool to avoid blocking
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            None, 
+            lambda: model.generate_response(conversation_history, num_responses=num_responses, **config)
+        )
+
     def expand_node(
         self,
         node: DialogueNode,
@@ -257,6 +342,102 @@ class BaseRollout(ABC):
 
         # Generate responses
         responses = self.generate_responses(
+            normalized_history,
+            model=model_to_use,
+            num_responses=num_responses,
+            sampling=sampling,
+            enable_thinking=enable_thinking,
+            **gen_kwargs,
+        )
+
+        # Create child nodes
+        children = []
+        for i, (response_text, logprobs) in enumerate(responses):
+            child = DialogueNode(
+                message=response_text,
+                role=next_role,
+                logprobs=logprobs,  # Save logprobs from rollout time policy (π_old)
+                generation_id=f"{node.generation_id or 'root'}_{i}",
+                model_name=getattr(model_to_use, "name", "unknown"),
+                is_gen=True,
+            )
+
+            # Check termination for new child
+            should_terminate, reason = self.check_termination(child)
+            if should_terminate:
+                child.mark_terminal(reason)
+
+            node.add_child(child)
+            children.append(child)
+
+        return children
+
+    async def expand_node_async(
+        self,
+        node: DialogueNode,
+        num_responses: int = 1,
+        model: Optional[ModelInterface] = None,
+        sampling: bool = False,
+        is_gen: bool = True,
+        enable_thinking: bool = False,
+        **gen_kwargs: Any,
+    ) -> List[DialogueNode]:
+        """Expand a node by generating child responses asynchronously.
+
+        Args:
+            node: Parent node to expand
+            num_responses: Number of child responses to generate
+            model: Model to use for generation
+            **gen_kwargs: Generation parameters
+
+        Returns:
+            List of new child nodes
+        """
+        # Check if node is terminal
+        should_terminate, reason = self.check_termination(node)
+        if should_terminate:
+            node.mark_terminal(reason)
+            return []
+
+        # Determine next role based on conversation history
+        # This is more robust than relying on node.role, especially when
+        # continuing from existing dialogue history
+        next_role = self._get_next_role(node)
+
+        # Get conversation history with persona-specific system messages.
+        # If next_role is assistant (policy speaks), prefer assistant-oriented system key;
+        # if next_role is user (customer speaks), prefer user-oriented system key.
+        system_key = None
+        if next_role == "assistant":
+            system_key = "system_messages_assistant"
+        else:
+            system_key = "system_messages_user"
+        history = node.get_conversation_history(system_messages_key=system_key)
+
+        # Select model based on next role if not explicitly provided
+        # - When assistant responds, use policy_model
+        # - Otherwise (e.g., user turn), use actor_model
+        if model is None:
+            if self.use_actor_for_assistant:
+                model_to_use = self.actor_model
+            else:
+                if next_role == "assistant":
+                    model_to_use = self.policy_model
+                else:
+                    model_to_use = self.actor_model
+        else:
+            model_to_use = model
+
+        # Normalize history so the underlying LLM always replies as assistant.
+        # If the next desired role is 'user', swap user/assistant roles in the
+        # history so that the LLM still generates an 'assistant' reply, which we
+        # will then attribute to a 'user' turn in the tree.
+        normalized_history = self._normalize_history_for_assistant_generation(
+            history, next_role
+        )
+
+        # Generate responses asynchronously
+        responses = await self.generate_responses_async(
             normalized_history,
             model=model_to_use,
             num_responses=num_responses,
