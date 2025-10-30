@@ -65,6 +65,15 @@ python train_grpo.py \
 
 如果 vLLM 服务在远端主机，请将 `--rollout_vllm_base_url` 改为远端地址，例如：`http://10.150.104.32:8887`。
 
+**性能对比（同步 vs 异步 Rollout）**
+
+测试配置：Qwen3-8B, 4个节点, 每个turn 16个回复, 1个turn。
+
+- **同步 Rollout（Sync）**：25.03 秒
+- **异步 Rollout（Async）**：13.96 秒
+
+异步 Rollout 相比同步版本性能提升约 **44%**，通过并行处理多个请求显著减少了等待时间。建议在使用 vLLM 服务或 OpenAI API 时启用 `--use_async_remote_vllm_rollout` 参数以获得更好的训练效率。
+# TODO 添加/测试 第三方接口的异步模式
 
 
 ### 基本使用示例

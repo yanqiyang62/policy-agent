@@ -19,6 +19,7 @@ from tqdm import tqdm
 from losses.grpo import GrpoLoss
 from models.base import ModelInterface
 from models.online_model import OnlineModel
+from models.openai_model import OpenAIModel
 from rollouts.base import BaseRollout
 from rollouts.dialogue_node import DialogueNode
 from training.logger import ConsoleLogger
@@ -276,7 +277,7 @@ class GRPOTrainer:
         console_logger: Optional[ConsoleLogger] = None,  # Add console_logger parameter
         rollout_use_vllm: bool = False,
         enable_thinking: bool = False,
-        use_async_rollout: bool = False,
+        use_async_remote_vllm_rollout: bool = False,
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -305,6 +306,7 @@ class GRPOTrainer:
             world_size: Total number of processes for distributed training
             console_logger: Console logger instance (optional, will create one if not provided)
             rollout_use_vllm: Whether to use vllm for rollout
+            use_async_remote_vllm_rollout: Whether to use async rollout for remote vLLM or OpenAI API models
             **kwargs: Other parameters
         """
         self.policy_model = policy_model
@@ -327,15 +329,26 @@ class GRPOTrainer:
         self.world_size = world_size
         self.rollout_use_vllm = rollout_use_vllm
         self.enable_thinking = enable_thinking
-        self.use_async_rollout = use_async_rollout
+        self.use_async_remote_vllm_rollout = use_async_remote_vllm_rollout
+        
         # Use provided console logger or create a new one
         if console_logger is not None:
             self.console_logger = console_logger
         else:
             self.console_logger = ConsoleLogger("GRPO", rank=rank)
-
-        # Create output directory (only on rank 0)
+        
+        # Determine if async rollout should be enabled
+        # Only enable async for remote vLLM or OpenAI API models
         if self.rank == 0:
+            is_openai_model = isinstance(self.rollout.actor_model, OpenAIModel)
+            self.use_async_rollout = use_async_remote_vllm_rollout and (rollout_use_vllm or is_openai_model)
+        
+            if use_async_remote_vllm_rollout and not (rollout_use_vllm or is_openai_model):
+                self.console_logger.warning(
+                    "use_async_remote_vllm_rollout is enabled but neither remote vLLM nor OpenAI model is used. "
+                    "Async rollout will be disabled."
+                )
+
             os.makedirs(output_dir, exist_ok=True)
 
         # Initialize loss function

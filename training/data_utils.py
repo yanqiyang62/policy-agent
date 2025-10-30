@@ -247,36 +247,21 @@ async def _execute_rollout_batch_async(
     reward_function: Optional[callable] = None,
     **rollout_kwargs: Any
 ) -> List[DialogueNode]:
-    """Execute rollout asynchronously on a batch of root nodes
-    
-    Note: rollout_async internally handles concurrency for beam expansion,
-    so we call it sequentially for each root_node to avoid double concurrency.
+    """Execute rollout asynchronously on a batch of root nodes.
+
+    若 rollout 提供 batch 异步接口，则按 batch-逐层并行expand方式执行并返回每个root的已扩展树（updated_root_nodes）。
     """
-    updated_root_nodes = []
-    
-    # Call rollout_async sequentially for each root_node
-    # The concurrency is handled inside rollout_async for beam expansion
-    for root_node in root_nodes:
-        try:
-            # Execute async rollout (which internally handles concurrency)
-            updated_root, conversation_histories = await rollout.rollout_async(
-                root_node=root_node,
-                num_turns=num_turns,
-                responses_per_turn=responses_per_turn,
-                **rollout_kwargs
-            )
-            
-            # Compute rewards bottom-up so we can propagate to the first assistant turn
-            if reward_function is not None:
-                compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
-            
-            updated_root_nodes.append(updated_root)
-        except Exception as e:
-            print(f"Warning: Failed to execute rollout for root node: {e}")
-            # Keep original node as fallback
-            updated_root_nodes.append(root_node)
-    
-    return updated_root_nodes
+    batch_results = await rollout.rollout_batch_async(
+        root_nodes=root_nodes,
+        num_turns=num_turns,
+        responses_per_turn=responses_per_turn,
+        **rollout_kwargs,
+    )
+    # 计算奖励并自底向上传播到第一层（与同步路径一致）
+    if reward_function is not None:
+        for updated_root in batch_results:
+            compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
+    return batch_results
 
 
 def parse_rollout_data(

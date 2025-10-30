@@ -248,6 +248,84 @@ class BeamSearchRollout(BaseRollout):
 
         return root_node, first_branch_histories
 
+    async def rollout_batch_async(
+        self,
+        root_nodes: List[DialogueNode],
+        num_turns: int = 1,
+        responses_per_turn: int = 1,
+        enable_thinking: bool = False,
+        **gen_kwargs: Any,
+    ) -> List[DialogueNode]:
+        """Batch rollout: 并行expand所有root_nodes，层层异步gather，每轮collect全部children为下一层batch，持续num_turns或全terminal。每层最多beam_width节点。返回每个root做完rollout后完整扩展的root树。"""
+        current_nodes = root_nodes
+
+        async def _expand_or_pass(node: DialogueNode) -> List[DialogueNode]:
+            if node.is_terminal:
+                return [node]
+            return await self.expand_node_async(
+                node,
+                num_responses=responses_per_turn,
+                sampling=self.rollout_sampling,
+                enable_thinking=enable_thinking,
+                **gen_kwargs,
+            )
+
+        for _ in range(num_turns):
+            tasks = [_expand_or_pass(node) for node in current_nodes]
+            all_children = await asyncio.gather(*tasks, return_exceptions=False)
+            next_nodes = [child for children in all_children for child in children]
+            # 公平的 beam_width 控制：按父节点均匀分配
+            if self.beam_width and len(next_nodes) > self.beam_width:
+                max_total = self.beam_width
+                selected: List[DialogueNode] = []
+                parents_children: List[List[DialogueNode]] = all_children  # 与 current_nodes 对齐
+                num_parents = len(parents_children)
+
+                # 记录每个父节点已选取的子节点数量
+                consumed = [0] * num_parents
+
+                def take_from_parent(parent_idx: int) -> bool:
+                    # 限制每个父节点最多选 responses_per_turn 个
+                    cap = responses_per_turn
+                    children_list = parents_children[parent_idx]
+                    if consumed[parent_idx] < cap and consumed[parent_idx] < len(children_list):
+                        selected.append(children_list[consumed[parent_idx]])
+                        consumed[parent_idx] += 1
+                        return True
+                    return False
+
+                if max_total >= num_parents:
+                    # 第一轮：尽量确保每个父节点至少一个（若有）
+                    for pid in range(num_parents):
+                        if len(selected) >= max_total:
+                            break
+                        take_from_parent(pid)
+                    # 剩余容量：轮转地从父节点再取，直到达到cap或无可取
+                    remaining = max_total - len(selected)
+                    made_progress = True
+                    while remaining > 0 and made_progress:
+                        made_progress = False
+                        for pid in range(num_parents):
+                            if remaining <= 0:
+                                break
+                            if take_from_parent(pid):
+                                remaining -= 1
+                                made_progress = True
+                else:
+                    # 容量少于父节点数：仅给前 max_total 个有孩子的父节点各取一个
+                    for pid in range(num_parents):
+                        if len(selected) >= max_total:
+                            break
+                        if take_from_parent(pid):
+                            continue
+
+                next_nodes = selected
+            if not next_nodes or all(node.is_terminal for node in next_nodes):
+                break
+            current_nodes = next_nodes
+        # 返回每个已完成树展开的root（即输入顺序的root_nodes本身）
+        return root_nodes
+
     def _expand_beam(
         self, beam: List[DialogueNode], responses_per_turn: int = 2, enable_thinking: bool = False, **gen_kwargs: Any
     ) -> List[DialogueNode]:

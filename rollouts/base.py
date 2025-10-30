@@ -377,7 +377,7 @@ class BaseRollout(ABC):
         node: DialogueNode,
         num_responses: int = 1,
         model: Optional[ModelInterface] = None,
-        sampling: bool = False,
+        sampling: bool = True,
         is_gen: bool = True,
         enable_thinking: bool = False,
         **gen_kwargs: Any,

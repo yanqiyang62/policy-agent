@@ -54,5 +54,5 @@ deepspeed \
     --log_dir "./logs" \
     --rollout_use_vllm \
     --rollout_vllm_base_url "http://localhost:8887" \
-    --use_async_rollout
+    --use_async_remote_vllm_rollout
 
