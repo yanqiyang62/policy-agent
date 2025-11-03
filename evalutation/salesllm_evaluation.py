@@ -80,7 +80,21 @@ def parse_args() -> argparse.Namespace:
         "--reasoning_effort", 
         type=str, 
         default='minimal',
-        help="Reasoning effort parameter for API calls"
+        help="Reasoning effort parameter for API calls (default for both assistant and user)"
+    )
+
+    parser.add_argument(
+        "--assistant_reasoning_effort", 
+        type=str, 
+        default=None,
+        help="Reasoning effort parameter for assistant model (default: use --reasoning_effort)"
+    )
+
+    parser.add_argument(
+        "--user_reasoning_effort", 
+        type=str, 
+        default=None,
+        help="Reasoning effort parameter for user model (default: use --reasoning_effort)"
     )
 
     parser.add_argument(
@@ -233,7 +247,7 @@ def init_vllm_colocate(args):
     print('vLLM colocate 模式初始化完成')
     return llm
 
-def generate_output_filename(args, user_temp, assistant_temp):
+def generate_output_filename(args, user_temp, assistant_temp, user_reasoning_effort, assistant_reasoning_effort):
     """根据参数组合生成输出文件名"""
     # 提取模型名称（简化显示）
     assistant_model = args.assistant_model_name
@@ -254,8 +268,16 @@ def generate_output_filename(args, user_temp, assistant_temp):
     ]
     
     # 如果 reasoning_effort 不是默认值，也加到文件名中
-    if args.reasoning_effort != 'minimal':
-        parts.append(f"reasoning_{args.reasoning_effort}")
+    if assistant_reasoning_effort != 'minimal' or user_reasoning_effort != 'minimal':
+        if assistant_reasoning_effort == user_reasoning_effort:
+            # 如果两者相同，只添加一个
+            parts.append(f"reasoning_{assistant_reasoning_effort}")
+        else:
+            # 如果不同，分别添加
+            if assistant_reasoning_effort != 'minimal':
+                parts.append(f"assistant_reasoning_{assistant_reasoning_effort}")
+            if user_reasoning_effort != 'minimal':
+                parts.append(f"user_reasoning_{user_reasoning_effort}")
     
     # 如果 judge_reasoning_effort 不是默认值，也加到文件名中
     if args.judge_reasoning_effort != 'high':
@@ -290,8 +312,12 @@ def run_dialogue(args):
     user_temp = args.user_temperature if args.user_temperature is not None else args.temperature
     assistant_temp = args.assistant_temperature if args.assistant_temperature is not None else args.temperature
     
+    # 设置 reasoning_effort 默认值
+    user_reasoning_effort = args.user_reasoning_effort if args.user_reasoning_effort is not None else args.reasoning_effort
+    assistant_reasoning_effort = args.assistant_reasoning_effort if args.assistant_reasoning_effort is not None else args.reasoning_effort
+    
     # 生成输出文件名
-    fname = generate_output_filename(args, user_temp, assistant_temp)
+    fname = generate_output_filename(args, user_temp, assistant_temp, user_reasoning_effort, assistant_reasoning_effort)
     print(f"输出文件: {fname}")
 
     for i, sc in enumerate(tqdm(system_configs, desc="处理对话")):
@@ -357,7 +383,7 @@ def run_dialogue(args):
                             assistant_temp, 
                             current_speaker,
                             top_p=args.top_p,
-                            reasoning_effort=args.reasoning_effort
+                            reasoning_effort=assistant_reasoning_effort
                         )
                 else:
                     assistant_model = args.assistant_model_name
@@ -368,7 +394,7 @@ def run_dialogue(args):
                         assistant_temp, 
                         current_speaker,
                         top_p=args.top_p,
-                        reasoning_effort=args.reasoning_effort
+                        reasoning_effort=assistant_reasoning_effort
                     )
                 
                 assistant_history.append({"role": "assistant" , "content": reply})
@@ -387,7 +413,7 @@ def run_dialogue(args):
                     user_temp, 
                     current_speaker,
                     top_p=args.top_p,
-                    reasoning_effort=args.reasoning_effort
+                    reasoning_effort=user_reasoning_effort
                 )
                 
                 user_history.append({"role": "assistant" , "content": reply})

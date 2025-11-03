@@ -1,4 +1,8 @@
 from openai import OpenAI
+try:
+    from openai import AsyncOpenAI  # type: ignore
+except Exception:  # pragma: no cover
+    AsyncOpenAI = None  # type: ignore
 import re
 import json
 from datetime import datetime
@@ -6,21 +10,28 @@ import os
 
 # Global client instance
 _client = None
+_async_client = None
 
 def init_client(end_point: str, api_key: str):
-    """Initialize the global OpenAI client."""
-    global _client
-    _client = OpenAI(
-        base_url=end_point,
-        api_key=api_key
-    )
+    """Initialize the global OpenAI client (sync and async if available)."""
+    global _client, _async_client
+    _client = OpenAI(base_url=end_point, api_key=api_key)
+    if AsyncOpenAI is not None:
+        _async_client = AsyncOpenAI(base_url=end_point, api_key=api_key)
 
 def get_client(end_point: str, api_key: str):
-    """Get or initialize the global OpenAI client."""
+    """Get or initialize the global OpenAI client (sync)."""
     global _client
     if _client is None:
         init_client(end_point, api_key)
     return _client
+
+def get_async_client(end_point: str, api_key: str):
+    """Get or initialize the global Async OpenAI client if available; else None."""
+    global _async_client
+    if _async_client is None:
+        init_client(end_point, api_key)
+    return _async_client
 
 def _build_end_judge_prompt(history: list[dict], language: str, auto_thinking: bool) -> str:
     # Only provide the transcript; do not include any system prompts from the original dialogue
@@ -134,4 +145,97 @@ def judge_ORM(history: list[dict], model_name: str, temperature: float, end_poin
         else:
             print(res)
             raise ValueError(f"Judge ORM return invalid response {res}, but {match[-1]} matched")
+
+# ---------------- Async helpers for batch usage ----------------
+import asyncio
+
+async def async_judge_end(history: list[dict], model_name: str, temperature: float, end_point: str, api_key: str, auto_thinking: bool, reasoning_effort: str = "high") -> bool:
+    client = get_async_client(end_point, api_key)
+    prompt = _build_end_judge_prompt(history, "english", auto_thinking)
+    if client is not None:
+        try:
+            chat_completion = await client.chat.completions.create(
+                messages=prompt,
+                model=model_name,
+                temperature=temperature,
+                top_p=0.01,
+                reasoning_effort=reasoning_effort,
+            )
+            res = chat_completion.choices[0].message.content or ""
+            match = re.findall(r'\{[^{}]*\}', res)
+            res_json = json.loads(match[-1])
+            return bool(res_json.get("should_end", False))
+        except Exception:
+            # Fallback to sync in thread
+            return await asyncio.to_thread(
+                judge_end,
+                history,
+                model_name,
+                temperature,
+                end_point,
+                api_key,
+                auto_thinking,
+                reasoning_effort,
+            )
+    # No async client available, run sync in thread
+    return await asyncio.to_thread(
+        judge_end,
+        history,
+        model_name,
+        temperature,
+        end_point,
+        api_key,
+        auto_thinking,
+        reasoning_effort,
+    )
+
+async def async_judge_end_batch(histories: list[list[dict]], model_name: str, temperature: float, end_point: str, api_key: str, auto_thinking: bool, reasoning_effort: str = "high") -> list[bool]:
+    tasks = [async_judge_end(h, model_name, temperature, end_point, api_key, auto_thinking, reasoning_effort) for h in histories]
+    return await asyncio.gather(*tasks)
+
+async def async_judge_ORM(history: list[dict], model_name: str, temperature: float, end_point: str, api_key: str, assistant_goal: str, auto_thinking: bool, reasoning_effort: str = "high") -> tuple[str, str | None]:
+    client = get_async_client(end_point, api_key)
+    request_msgs = _build_ORM_judge_prompt(history, "chinese", assistant_goal, auto_thinking)
+    if client is not None:
+        try:
+            chat_completion = await client.chat.completions.create(
+                messages=request_msgs,
+                model=model_name,
+                temperature=temperature,
+                top_p=0.01,
+                reasoning_effort=reasoning_effort,
+            )
+            res = chat_completion.choices[0].message.content or ""
+            think = getattr(chat_completion.choices[0].message, "reasoning_content", None)
+            match = re.search(r'(?s)(?:.*</think>\s*)?(.*)', res)
+            return (match.group(1) if match else res, think)
+        except Exception:
+            # Fallback to sync in thread
+            return await asyncio.to_thread(
+                judge_ORM,
+                history,
+                model_name,
+                temperature,
+                end_point,
+                api_key,
+                assistant_goal,
+                auto_thinking,
+                reasoning_effort,
+            )
+    # No async client available
+    return await asyncio.to_thread(
+        judge_ORM,
+        history,
+        model_name,
+        temperature,
+        end_point,
+        api_key,
+        assistant_goal,
+        auto_thinking,
+        reasoning_effort,
+    )
+
+async def async_judge_ORM_batch(histories: list[list[dict]], model_name: str, temperature: float, end_point: str, api_key: str, assistant_goal: str, auto_thinking: bool, reasoning_effort: str = "high") -> list[tuple[str, str | None]]:
+    tasks = [async_judge_ORM(h, model_name, temperature, end_point, api_key, assistant_goal, auto_thinking, reasoning_effort) for h in histories]
+    return await asyncio.gather(*tasks)
     
