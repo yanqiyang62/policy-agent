@@ -8,6 +8,7 @@ import threading
 import subprocess
 import time
 import requests
+import os
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GRPO training script")
@@ -71,28 +72,66 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--vllm_mode",
+        type=str,
+        choices=["colocate", "server_subprocess", "server_existing"],
+        default="server_existing",
+        help="vLLM running mode: colocate (direct Python API), server_subprocess (start server in subprocess), server_existing (use existing server)"
+    )
+
+    parser.add_argument(
+        "--vllm_server_port",
+        type=int,
+        default=8000,
+        help="Port for vLLM server (used in server modes)"
+    )
+
+    parser.add_argument(
         "--use_in_process_vllm", 
-        action="store_true"
+        action="store_true",
+        help="Deprecated: use --vllm_mode server_subprocess instead"
     )
 
     args = parser.parse_args()
     return args
 
 # === 调用封装 ===
-def chat(model, model_name, history, temperature, role):
-    if role == 'assistant':
-        rea_ef = 'high'
+def chat(model, model_name, history, temperature, role, is_colocate=False, reasoning_effort='minimal'):
+    """调用单个模型并返回回复
+    
+    Args:
+        model: OpenAI client (for server mode) or vllm LLM instance (for colocate mode)
+        model_name: Model name (for server mode) or ignored (for colocate mode)
+        history: Conversation history
+        temperature: Sampling temperature
+        role: Role (assistant/user)
+        is_colocate: Whether using colocate mode (vllm LLM instance)
+    """
+    if is_colocate:
+        # Colocate mode: use vllm LLM directly
+        from vllm import SamplingParams
+        messages = history
+        # Convert OpenAI format to vllm format if needed
+        prompt = model.get_tokenizer().apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        sampling_params = SamplingParams(
+            temperature=temperature,
+            top_p=0.99,
+            max_tokens=2048,
+        )
+        outputs = model.generate([prompt], sampling_params=sampling_params)
+        return outputs[0].outputs[0].text.strip()
     else:
-        rea_ef = None
-    """调用单个模型并返回回复"""
-    response = model.chat.completions.create(
-        model=model_name,
-        messages=history,
-        temperature=temperature,
-        top_p=0.99,
-        reasoning_effort=rea_ef
-    )
-    return response.choices[0].message.content.strip()
+        # Server mode: use OpenAI client
+        response = model.chat.completions.create(
+            model=model_name,
+            messages=history,
+            temperature=temperature,
+            top_p=0.99,
+            reasoning_effort=reasoning_effort
+        )
+        return response.choices[0].message.content.strip()
 
 def read_json_config(input_path):
     with open(input_path, 'r', encoding='utf-8') as f:
@@ -118,31 +157,35 @@ def wait_for_vllm_http(model_name, port=8000, timeout=1200):
             }
             r = requests.post(url, json=payload, timeout=5)
             if r.status_code == 200:
-                print("vLLM API 可用")
+                print(f"vLLM API 可用 (端口 {port})")
                 return
         except Exception:
             pass
         time.sleep(1)
-    raise TimeoutError("等待 vLLM API 超时")
+    raise TimeoutError(f"等待 vLLM API 超时 (端口 {port})")
 
 def start_vllm(args):
-    #os.environ["VLLM_DEVICE"] = "cpu"  # 强制 CPU 启动
-    #os.environ["VLLM_LOGGING_LEVEL"] = "DEBUG"
+    """启动 vLLM 服务器子进程"""
+    port = str(args.vllm_server_port)
     cmd = [
-    "python",
-    "-m", "vllm.entrypoints.openai.api_server",
-    "--model", args.local_model_name_path,
-    "--host", "0.0.0.0",
-    "--port", "8000"
+        "python",
+        "-m", "vllm.entrypoints.openai.api_server",
+        "--model", args.local_model_name_path,
+        "--host", "0.0.0.0",
+        "--port", port
     ]
 
     proc = subprocess.Popen(cmd)
+    wait_for_vllm_http(args.local_model_name_path, port=args.vllm_server_port)
+    return proc
 
-                            #stdout=subprocess.PIPE,
-                            #stderr=subprocess.STDOUT,
-                            #text=True)
-
-    wait_for_vllm_http(args.local_model_name_path)
+def init_vllm_colocate(args):
+    """初始化 colocate 模式的 vLLM LLM 实例"""
+    from vllm import LLM
+    print(f'初始化 vLLM colocate 模式，模型路径: {args.local_model_name_path}')
+    llm = LLM(model=args.local_model_name_path)
+    print('vLLM colocate 模式初始化完成')
+    return llm
 
 # === 主流程 ===
 def run_dialogue(args):
@@ -150,30 +193,50 @@ def run_dialogue(args):
     
     fname = "api_test_500_records.json"
 
-    if args.assistant_model_name == "local" and args.use_in_process_vllm:
-        print('startinging vllm...')
-        start_vllm(args)
+    # 处理向后兼容：如果使用了 --use_in_process_vllm，则自动设置为 server_subprocess 模式
+    if args.use_in_process_vllm and args.vllm_mode == "server_existing":
+        args.vllm_mode = "server_subprocess"
+        print("检测到 --use_in_process_vllm，自动设置 vllm_mode 为 server_subprocess")
+
+    # 初始化 vLLM（根据模式）
+    assistant_vllm_llm = None  # colocate 模式的 LLM 实例
+    vllm_server_proc = None  # server_subprocess 模式的进程
+    
+    if args.assistant_model_name == "local":
+        if args.vllm_mode == "colocate":
+            # Colocate 模式：直接初始化 vLLM LLM 实例
+            assistant_vllm_llm = init_vllm_colocate(args)
+        elif args.vllm_mode == "server_subprocess":
+            # Server 子进程模式：启动 vLLM 服务器
+            print('启动 vLLM 服务器子进程...')
+            vllm_server_proc = start_vllm(args)
 
     for i, sc in enumerate(system_configs):
         #if sc["id"] != "e8dcdedd-60d2-4d5f-831d-0c69f57ca4f3_26":
         #    continue
         user_system_message, assistant_system_message = to_dual_persona_system_messages(sc)
         
+        # 初始化 assistant client（根据模式）
         if args.assistant_model_name == "local":
-            assistant_client = OpenAI( 
-                base_url="http://localhost:8000/v1",
-                api_key="local-key"
+            if args.vllm_mode == "colocate":
+                # Colocate 模式：不需要 client，使用 assistant_vllm_llm
+                assistant_client = None
+            else:
+                # Server 模式：使用 OpenAI client 连接 vLLM 服务器
+                assistant_client = OpenAI( 
+                    base_url=f"http://localhost:{args.vllm_server_port}/v1",
+                    api_key="local-key"
                 )
         else:
             assistant_client = OpenAI( 
                 base_url=args.third_API_end_point,
                 api_key=args.third_API_key
-                )
+            )
         
         user_client = OpenAI( 
             base_url=args.third_API_end_point,
             api_key=args.third_API_key
-            )
+        )
 
         assistant_history = [
             {"role": "system", "content": assistant_system_message + " 请说中文。"}
@@ -188,43 +251,56 @@ def run_dialogue(args):
         current_speaker = "user"
         for turn in range(args.round_num):
             if current_speaker == "assistant":
+                # Assistant 回复
                 if args.assistant_model_name == "local":
-                    assistant_model = args.local_model_name_path
+                    if args.vllm_mode == "colocate":
+                        # Colocate 模式：直接使用 vLLM LLM 实例
+                        reply = chat(
+                            assistant_vllm_llm, 
+                            None, 
+                            assistant_history, 
+                            args.temperature, 
+                            current_speaker,
+                            is_colocate=True
+                        )
+                    else:
+                        # Server 模式：使用 OpenAI client
+                        assistant_model = args.local_model_name_path
+                        reply = chat(assistant_client, assistant_model, assistant_history, args.temperature, current_speaker)
                 else:
                     assistant_model = args.assistant_model_name
-                
-                reply = chat(assistant_client, assistant_model, assistant_history, args.temperature, current_speaker)
+                    reply = chat(assistant_client, assistant_model, assistant_history, args.temperature, current_speaker)
                 
                 assistant_history.append({"role": "assistant" , "content": reply})
-
                 user_history.append({"role": "user" , "content": reply})
-
                 records.append({"role": "assistant" , "content": reply})
                 current_speaker = "user"
                 if judge_end(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, args.auto_thinking):
                     break
 
             else:
+                # User 回复
                 reply = chat(user_client, args.user_model_name, user_history, args.temperature, current_speaker)
                 
                 user_history.append({"role": "assistant" , "content": reply})
-
                 assistant_history.append({"role": "user" , "content": reply})
-
                 records.append({"role": "user" , "content": reply})
                 current_speaker = "assistant"    
             print(records)
 
-        score = judge_ORM(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, "成功向客户销售产品.", args.auto_thinking)
+        score, think = judge_ORM(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, "成功向客户销售产品.", args.auto_thinking)
         print("此对话ORM:", score)
+        print("此对话ORM思考:", think)
         
         
         trail = sc
         trail["messages"] = records
         trail["ORM"] = score
+        trail["ORM_think"] = think
         # === 保存结果 ===
         with open(fname, "a", encoding="utf-8") as f:
-            json.dump(trail, f, ensure_ascii=False, indent=2)
+            json.dump(trail, f, ensure_ascii=False)
+            f.write("\n")  # JSONL 格式：每行一个 JSON 对象
         print(f"第{i+1}个对话已保存到 {fname}")
         
 

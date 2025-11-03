@@ -108,10 +108,10 @@ def judge_ORM(history: list[dict], model_name: str, temperature: float, end_poin
         reasoning_effort='high'
     )
     res = chat_completion.choices[0].message.content
-    #think = chat_completion.choices[0].message.reasoning_content
+    think = chat_completion.choices[0].message.reasoning_content
     try:
         match = re.search(r'(?s)(?:.*</think>\s*)?(.*)', res)
-        return match.group(1)
+        return match.group(1), think
     except:
         raise ValueError(f"Judge ORM return invalid response {res}, but {match[-1]} matched")
     
