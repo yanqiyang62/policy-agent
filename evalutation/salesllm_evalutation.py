@@ -212,7 +212,7 @@ def run_dialogue(args):
             vllm_server_proc = start_vllm(args)
 
     for i, sc in enumerate(system_configs):
-        #if sc["id"] != "e8dcdedd-60d2-4d5f-831d-0c69f57ca4f3_26":
+        #if sc["id"] != "f710a17e-e272-47d1-a323-e3151956a6e3_21":
         #    continue
         user_system_message, assistant_system_message = to_dual_persona_system_messages(sc)
         
