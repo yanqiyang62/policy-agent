@@ -71,7 +71,7 @@ def _build_ORM_judge_prompt(history: list[dict], language: str, assistant_goal: 
         prompt.append({"role": "user", "content": ""})
     return prompt
 
-def judge_end(history: list[dict], model_name: str, temperature: float, end_point:str, api_key:str, auto_thinking: bool, retry_count: int = 0) -> bool:
+def judge_end(history: list[dict], model_name: str, temperature: float, end_point:str, api_key:str, auto_thinking: bool, reasoning_effort: str = "high", retry_count: int = 0) -> bool:
     prompt = _build_end_judge_prompt(history, "english", auto_thinking)
     client = OpenAI( 
         base_url=end_point,
@@ -82,7 +82,7 @@ def judge_end(history: list[dict], model_name: str, temperature: float, end_poin
         model=model_name,
         temperature=temperature,
         top_p=0.01,
-        reasoning_effort='high'
+        reasoning_effort=reasoning_effort
     )
     res = chat_completion.choices[0].message.content
     #think = chat_completion.choices[0].message.reasoning_content
@@ -92,13 +92,13 @@ def judge_end(history: list[dict], model_name: str, temperature: float, end_poin
     except:
         if retry_count < 3:
             print('retrying for judge end...')
-            return judge_end(history, model_name, temperature, end_point, api_key, auto_thinking, retry_count+1)
+            return judge_end(history, model_name, temperature, end_point, api_key, auto_thinking, reasoning_effort, retry_count+1)
         else:
             print(res_json)
             raise ValueError(f"Judge end return invalid response '{res}', but '{match[-1]}' matched")
     return res_json["should_end"]
 
-def judge_ORM(history: list[dict], model_name: str, temperature: float, end_point:str, api_key:str, assistant_goal:str, auto_thinking: bool, retry_count: int = 0) -> str:
+def judge_ORM(history: list[dict], model_name: str, temperature: float, end_point:str, api_key:str, assistant_goal:str, auto_thinking: bool, reasoning_effort: str = "high", retry_count: int = 0) -> str:
     prompt = _build_ORM_judge_prompt(history, "chinese", assistant_goal, auto_thinking)
     client = OpenAI( 
         base_url=end_point,
@@ -109,7 +109,7 @@ def judge_ORM(history: list[dict], model_name: str, temperature: float, end_poin
         model=model_name,
         temperature=temperature,
         top_p=0.01,
-        reasoning_effort='high'
+        reasoning_effort=reasoning_effort
     )
     res = chat_completion.choices[0].message.content
     think = chat_completion.choices[0].message.reasoning_content
@@ -119,7 +119,7 @@ def judge_ORM(history: list[dict], model_name: str, temperature: float, end_poin
     except:
         if retry_count < 3:
             print('retrying for judge ORM...')
-            return judge_ORM(history, model_name, temperature, end_point, api_key, assistant_goal, auto_thinking, retry_count+1)
+            return judge_ORM(history, model_name, temperature, end_point, api_key, assistant_goal, auto_thinking, reasoning_effort, retry_count+1)
         else:
             print(res)
             raise ValueError(f"Judge ORM return invalid response {res}, but {match[-1]} matched")

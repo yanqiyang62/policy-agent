@@ -128,6 +128,14 @@ def parse_args() -> argparse.Namespace:
         help="Deprecated: use --vllm_mode server_subprocess instead"
     )
 
+    parser.add_argument(
+        "--judge_reasoning_effort",
+        type=str,
+        choices=["low", "medium", "high"],
+        default="high",
+        help="Reasoning effort parameter for judge models (judge_end and judge_ORM)"
+    )
+
     args = parser.parse_args()
     return args
 
@@ -249,6 +257,10 @@ def generate_output_filename(args, user_temp, assistant_temp):
     if args.reasoning_effort != 'minimal':
         parts.append(f"reasoning_{args.reasoning_effort}")
     
+    # 如果 judge_reasoning_effort 不是默认值，也加到文件名中
+    if args.judge_reasoning_effort != 'high':
+        parts.append(f"judge_reasoning_{args.judge_reasoning_effort}")
+    
     filename = "_".join(parts) + ".jsonl"
     return filename
 
@@ -363,7 +375,7 @@ def run_dialogue(args):
                 user_history.append({"role": "user" , "content": reply})
                 records.append({"role": "assistant" , "content": reply})
                 current_speaker = "user"
-                if judge_end(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, args.auto_thinking):
+                if judge_end(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, args.auto_thinking, args.judge_reasoning_effort):
                     break
 
             else:
@@ -383,7 +395,7 @@ def run_dialogue(args):
                 records.append({"role": "user" , "content": reply})
                 current_speaker = "assistant"
 
-        score, think = judge_ORM(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, "成功向客户销售产品.", args.auto_thinking)
+        score, think = judge_ORM(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, "成功向客户销售产品.", args.auto_thinking, args.judge_reasoning_effort)
         
         trail = sc
         trail["messages"] = records
