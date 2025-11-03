@@ -13,5 +13,11 @@ python3 salesllm_evalutation.py \
     --cuda_visible 5 \
     --round_num 20 \
     --vllm_mode server_existing \
-    --vllm_server_port 8887
+    --vllm_server_port 8887 \
+    --temperature 0.4 \
+    --user_temperature 0.4 \
+    --assistant_temperature 0.4 \
+    --top_p 0.99 \
+    --reasoning_effort minimal \
+    --input_file sampled_500.json
 

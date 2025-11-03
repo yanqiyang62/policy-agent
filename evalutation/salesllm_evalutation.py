@@ -9,6 +9,7 @@ import subprocess
 import time
 import requests
 import os
+from tqdm import tqdm
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GRPO training script")
@@ -55,6 +56,34 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--user_temperature", 
+        type=float, 
+        default=None,
+        help="Temperature for user model (default: use --temperature)"
+    )
+
+    parser.add_argument(
+        "--assistant_temperature", 
+        type=float, 
+        default=None,
+        help="Temperature for assistant model (default: use --temperature)"
+    )
+
+    parser.add_argument(
+        "--top_p", 
+        type=float, 
+        default=0.99,
+        help="Top-p sampling parameter"
+    )
+
+    parser.add_argument(
+        "--reasoning_effort", 
+        type=str, 
+        default='minimal',
+        help="Reasoning effort parameter for API calls"
+    )
+
+    parser.add_argument(
         "--cuda_visible",
         type=str,
         default="0"
@@ -69,6 +98,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--auto_thinking", 
         action="store_true"
+    )
+
+    parser.add_argument(
+        "--input_file",
+        type=str,
+        default="sampled_500.json",
+        help="Input JSON file containing system configurations"
     )
 
     parser.add_argument(
@@ -96,7 +132,7 @@ def parse_args() -> argparse.Namespace:
     return args
 
 # === 调用封装 ===
-def chat(model, model_name, history, temperature, role, is_colocate=False, reasoning_effort='minimal'):
+def chat(model, model_name, history, temperature, role, is_colocate=False, top_p=0.99, reasoning_effort='minimal'):
     """调用单个模型并返回回复
     
     Args:
@@ -106,6 +142,8 @@ def chat(model, model_name, history, temperature, role, is_colocate=False, reaso
         temperature: Sampling temperature
         role: Role (assistant/user)
         is_colocate: Whether using colocate mode (vllm LLM instance)
+        top_p: Top-p sampling parameter
+        reasoning_effort: Reasoning effort parameter for API calls
     """
     if is_colocate:
         # Colocate mode: use vllm LLM directly
@@ -117,7 +155,7 @@ def chat(model, model_name, history, temperature, role, is_colocate=False, reaso
         )
         sampling_params = SamplingParams(
             temperature=temperature,
-            top_p=0.99,
+            top_p=top_p,
             max_tokens=2048,
         )
         outputs = model.generate([prompt], sampling_params=sampling_params)
@@ -128,7 +166,7 @@ def chat(model, model_name, history, temperature, role, is_colocate=False, reaso
             model=model_name,
             messages=history,
             temperature=temperature,
-            top_p=0.99,
+            top_p=top_p,
             reasoning_effort=reasoning_effort
         )
         return response.choices[0].message.content.strip()
@@ -187,12 +225,37 @@ def init_vllm_colocate(args):
     print('vLLM colocate 模式初始化完成')
     return llm
 
+def generate_output_filename(args, user_temp, assistant_temp):
+    """根据参数组合生成输出文件名"""
+    # 提取模型名称（简化显示）
+    assistant_model = args.assistant_model_name
+    if assistant_model == "local":
+        # 对于本地模型，使用路径的最后一部分
+        assistant_model = os.path.basename(args.local_model_name_path)
+    
+    user_model = args.user_model_name
+    # 简化模型名称（移除特殊字符，限制长度）
+    assistant_model = assistant_model.replace("/", "_").replace("-", "_")[:30]
+    user_model = user_model.replace("/", "_").replace("-", "_")[:30]
+    
+    # 构建文件名
+    parts = [
+        f"assistant_{assistant_model}_T{assistant_temp:.2f}",
+        f"user_{user_model}_T{user_temp:.2f}",
+        f"top_p{args.top_p:.2f}"
+    ]
+    
+    # 如果 reasoning_effort 不是默认值，也加到文件名中
+    if args.reasoning_effort != 'minimal':
+        parts.append(f"reasoning_{args.reasoning_effort}")
+    
+    filename = "_".join(parts) + ".jsonl"
+    return filename
+
 # === 主流程 ===
 def run_dialogue(args):
-    system_configs = read_json_config('sampled_500.json')
+    system_configs = read_json_config(args.input_file)
     
-    fname = "api_test_500_records.json"
-
     # 处理向后兼容：如果使用了 --use_in_process_vllm，则自动设置为 server_subprocess 模式
     if args.use_in_process_vllm and args.vllm_mode == "server_existing":
         args.vllm_mode = "server_subprocess"
@@ -211,7 +274,15 @@ def run_dialogue(args):
             print('启动 vLLM 服务器子进程...')
             vllm_server_proc = start_vllm(args)
 
-    for i, sc in enumerate(system_configs):
+    # 设置 temperature 默认值
+    user_temp = args.user_temperature if args.user_temperature is not None else args.temperature
+    assistant_temp = args.assistant_temperature if args.assistant_temperature is not None else args.temperature
+    
+    # 生成输出文件名
+    fname = generate_output_filename(args, user_temp, assistant_temp)
+    print(f"输出文件: {fname}")
+
+    for i, sc in enumerate(tqdm(system_configs, desc="处理对话")):
         #if sc["id"] != "f710a17e-e272-47d1-a323-e3151956a6e3_21":
         #    continue
         user_system_message, assistant_system_message = to_dual_persona_system_messages(sc)
@@ -259,17 +330,34 @@ def run_dialogue(args):
                             assistant_vllm_llm, 
                             None, 
                             assistant_history, 
-                            args.temperature, 
+                            assistant_temp, 
                             current_speaker,
-                            is_colocate=True
+                            is_colocate=True,
+                            top_p=args.top_p
                         )
                     else:
                         # Server 模式：使用 OpenAI client
                         assistant_model = args.local_model_name_path
-                        reply = chat(assistant_client, assistant_model, assistant_history, args.temperature, current_speaker)
+                        reply = chat(
+                            assistant_client, 
+                            assistant_model, 
+                            assistant_history, 
+                            assistant_temp, 
+                            current_speaker,
+                            top_p=args.top_p,
+                            reasoning_effort=args.reasoning_effort
+                        )
                 else:
                     assistant_model = args.assistant_model_name
-                    reply = chat(assistant_client, assistant_model, assistant_history, args.temperature, current_speaker)
+                    reply = chat(
+                        assistant_client, 
+                        assistant_model, 
+                        assistant_history, 
+                        assistant_temp, 
+                        current_speaker,
+                        top_p=args.top_p,
+                        reasoning_effort=args.reasoning_effort
+                    )
                 
                 assistant_history.append({"role": "assistant" , "content": reply})
                 user_history.append({"role": "user" , "content": reply})
@@ -280,18 +368,22 @@ def run_dialogue(args):
 
             else:
                 # User 回复
-                reply = chat(user_client, args.user_model_name, user_history, args.temperature, current_speaker)
+                reply = chat(
+                    user_client, 
+                    args.user_model_name, 
+                    user_history, 
+                    user_temp, 
+                    current_speaker,
+                    top_p=args.top_p,
+                    reasoning_effort=args.reasoning_effort
+                )
                 
                 user_history.append({"role": "assistant" , "content": reply})
                 assistant_history.append({"role": "user" , "content": reply})
                 records.append({"role": "user" , "content": reply})
-                current_speaker = "assistant"    
-            print(records)
+                current_speaker = "assistant"
 
         score, think = judge_ORM(records, args.judge_model_name, args.temperature, args.third_API_end_point, args.third_API_key, "成功向客户销售产品.", args.auto_thinking)
-        print("此对话ORM:", score)
-        print("此对话ORM思考:", think)
-        
         
         trail = sc
         trail["messages"] = records
@@ -301,7 +393,6 @@ def run_dialogue(args):
         with open(fname, "a", encoding="utf-8") as f:
             json.dump(trail, f, ensure_ascii=False)
             f.write("\n")  # JSONL 格式：每行一个 JSON 对象
-        print(f"第{i+1}个对话已保存到 {fname}")
         
 
 if __name__ == "__main__":
