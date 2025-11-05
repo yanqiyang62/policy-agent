@@ -8,7 +8,7 @@ export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 # --model "/opt/nlp/MODELS/Qwen/Qwen3-4B" \
 trl vllm-serve \
-    --model "/data6/models/Qwen3-8B-nothink" \
+    --model "/data6/models/Qwen3-1.7B-nothink" \
     --tensor-parallel-size 1 \
     --port 8887 \
     --gpu-memory-utilization 0.9

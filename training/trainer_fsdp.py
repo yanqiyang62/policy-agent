@@ -1,5 +1,6 @@
 """GRPO trainer with FSDP support and pluggable logging backends (MLflow or TensorBoard)"""
 
+import asyncio
 import gc
 import importlib.util
 import json
@@ -887,9 +888,8 @@ class GRPOTrainerFSDP:
                         {"best_reward": float(self.best_reward)}, step=self.global_step
                     )
 
-            # Periodic checkpoint saving: all ranks enter FSDP save; only rank 0 writes
-            if (epoch + 1) % max(1, num_epochs // 5) == 0:
-                self._save_checkpoint(f"epoch_{epoch + 1}")
+            # Save model after each epoch: all ranks must enter FSDP state_dict; only rank 0 writes
+            self._save_epoch_model(epoch)
 
         total_time = time.time() - start_time
         self.console_logger.info(f"\nTraining completed! Total time: {total_time:.2f} seconds")
@@ -1174,6 +1174,12 @@ class GRPOTrainerFSDP:
             if self.global_step % self.logging_steps == 0 and self.rank == 0:
                 self._log_training_step(loss_outputs, rewards)
 
+            # Save checkpoint every save_steps (only on rank 0)
+            if self.global_step % self.save_steps == 0 and self.rank == 0:
+                checkpoint_tag = f"step_{self.global_step}"
+                self._save_checkpoint(tag=checkpoint_tag)
+                self.console_logger.info(f"Model saved at step {self.global_step}")
+
             # Clean up GPU memory after each batch
             del batch_data, training_batch, old_logprobs, current_logprobs, loss_outputs
             if ref_logprobs is not None:
@@ -1218,7 +1224,7 @@ class GRPOTrainerFSDP:
                 )
 
                 # Calculate rewards
-                compute_rewards_from_tree(updated_root, self.reward_function)
+                asyncio.run(compute_rewards_from_tree(updated_root, self.reward_function))
 
                 # Collect leaf node rewards
                 leaf_nodes = updated_root.get_leaf_nodes()
@@ -1292,56 +1298,17 @@ class GRPOTrainerFSDP:
         self.console_logger.info("\n" + "=" * 50)
 
     def _save_checkpoint(self, tag: str = "latest") -> None:
-        """Save checkpoint with logging"""
+        """Save model bin file only (no checkpoint, optimizer state, etc.)"""
 
         checkpoint_dir = os.path.join(self.output_dir, "checkpoints")
         checkpoint_path = os.path.join(checkpoint_dir, f"checkpoint_{tag}")
         os.makedirs(checkpoint_path, exist_ok=True)
 
-        # For FSDP, we need to save the state dict properly
-        if isinstance(self.policy_model.model, FSDP):
-            # Save FSDP model state（offload to CPU, rank0 only）
-            full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-            # 兼容不同 PyTorch 版本：新版本用 full_state_dict_config，旧版本用 state_dict_config
-            try:
-                ctx = FSDP.state_dict_type(
-                    self.policy_model.model, StateDictType.FULL_STATE_DICT, full_state_dict_config=full_cfg
-                )
-            except TypeError:
-                ctx = FSDP.state_dict_type(
-                    self.policy_model.model, StateDictType.FULL_STATE_DICT, state_dict_config=full_cfg
-                )
-            with ctx:
-                state_dict = self.policy_model.model.state_dict()
-
-            # Only rank 0 saves the model
-            if self.rank == 0:
-                torch.save(state_dict, os.path.join(checkpoint_path, "pytorch_model.bin"))
-
-                # Save tokenizer
-                if hasattr(self.tokenizer, 'save_pretrained'):
-                    self.tokenizer.save_pretrained(checkpoint_path)
-        else:
-            # Standard PyTorch save (rank 0 only)
-            if self.rank == 0:
-                self.policy_model.save_model(checkpoint_path)
-
-        # Save training state (only on rank 0)
+        # Only save model bin file (rank 0 only)
         if self.rank == 0:
-            state_dict = {
-                "global_step": self.global_step,
-                "epoch": self.epoch,
-                "best_reward": self.best_reward,
-                "training_history": self.training_history,
-            }
-            torch.save(state_dict, os.path.join(checkpoint_path, "training_state.pt"))
+            self.policy_model.save_model(checkpoint_path)
 
-            # Save optimizer state
-            torch.save(self.optimizer.state_dict(), os.path.join(checkpoint_path, "optimizer.pt"))
-            if self.lr_scheduler:
-                torch.save(self.lr_scheduler.state_dict(), os.path.join(checkpoint_path, "scheduler.pt"))
-
-        self.console_logger.info(f"Checkpoint saved: {tag}")
+        self.console_logger.info(f"Model saved: {tag}")
 
     def _save_best_model(self) -> None:
         """Save best model with logging"""
@@ -1377,6 +1344,39 @@ class GRPOTrainerFSDP:
             self.logger.log_artifact(best_model_dir, "best_model")
 
         self.console_logger.info(f"Best model saved (reward: {self.best_reward:.4f})")
+
+    def _save_epoch_model(self, epoch: int) -> None:
+        """Save model for each epoch with logging"""
+        epoch_model_dir = os.path.join(self.output_dir, f"epoch_{epoch + 1}")
+        
+        # For FSDP, we need to save the state dict properly
+        if isinstance(self.policy_model.model, FSDP):
+            full_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+            try:
+                ctx = FSDP.state_dict_type(
+                    self.policy_model.model, StateDictType.FULL_STATE_DICT, full_state_dict_config=full_cfg
+                )
+            except TypeError:
+                ctx = FSDP.state_dict_type(
+                    self.policy_model.model, StateDictType.FULL_STATE_DICT, state_dict_config=full_cfg
+                )
+            with ctx:
+                state_dict = self.policy_model.model.state_dict()
+
+            # Only rank 0 saves the model
+            if self.rank == 0:
+                os.makedirs(epoch_model_dir, exist_ok=True)
+                torch.save(state_dict, os.path.join(epoch_model_dir, "pytorch_model.bin"))
+
+                # Save tokenizer
+                if hasattr(self.tokenizer, 'save_pretrained'):
+                    self.tokenizer.save_pretrained(epoch_model_dir)
+        else:
+            if self.rank == 0:
+                self.policy_model.save_model(epoch_model_dir)
+        
+        if self.rank == 0:
+            self.console_logger.info(f"Epoch {epoch + 1} model saved to {epoch_model_dir}")
 
     def _save_final_model(self) -> None:
         """Save final model and artifacts"""

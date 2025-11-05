@@ -427,6 +427,12 @@ def parse_args() -> argparse.Namespace:
         help="Evaluation interval"
     )
     parser.add_argument(
+        "--sample_rollout_step", 
+        type=int, 
+        default=None, 
+        help="Step interval for sampling rollout responses to see current model answers (None to disable)"
+    )
+    parser.add_argument(
         "--log_type", 
         type=str, 
         default="mlflow", 
@@ -1249,6 +1255,7 @@ def create_trainer(args: argparse.Namespace, policy_model, rollout, reward_udf, 
             rollout_use_vllm=args.rollout_use_vllm,
             enable_thinking=args.enable_thinking,
             use_async_remote_vllm_rollout=args.use_async_remote_vllm_rollout,
+            sample_rollout_step=args.sample_rollout_step,
             vllm_client=vllm_client,
         )
     

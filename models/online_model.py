@@ -383,32 +383,106 @@ class OnlineModel(TrainableModel):
         return torch.stack(logprobs_list) if logprobs_list else torch.tensor([])
 
     def save_model(self, save_path: str) -> None:
-        """Save model in safetensors format only
+        """Save model in bin format only (no checkpoint)
 
         Args:
             save_path: Save path
         """
-        os.makedirs(save_path, exist_ok=True)
+        import torch.distributed as dist
+        
+        # Only save on rank 0 for distributed training
+        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        
+        if rank == 0:
+            os.makedirs(save_path, exist_ok=True)
         
         if self.is_deepspeed_enabled and self.deepspeed_engine:
             # For DeepSpeed, get the model from engine
             model = self.deepspeed_engine.module
             
-            # Save model using save_pretrained with safetensors only
-            model.save_pretrained(
-                save_path,
-                safe_serialization=True  # This ensures only safetensors format
-            )
+            # Check if ZeRO-3 is enabled
+            zero_stage = 0
+            try:
+                # Try to get zero_stage from DeepSpeed engine config
+                if hasattr(self.deepspeed_engine, 'config'):
+                    zero_stage = self.deepspeed_engine.config.get('zero_optimization', {}).get('stage', 0)
+                elif hasattr(self.deepspeed_engine, 'zero_optimization'):
+                    zero_stage = self.deepspeed_engine.zero_optimization.get('stage', 0)
+                # Also check if ZeRO-3 is active by checking if parameters are partitioned
+                elif hasattr(self.deepspeed_engine, 'zero_optimization_partition_gradients'):
+                    # Check if ZeRO-3 partitioning is active
+                    if hasattr(model, 'named_parameters'):
+                        # Try to access a parameter to see if it's partitioned
+                        for name, param in model.named_parameters():
+                            if hasattr(param, 'ds_shape') or hasattr(param, 'ds_id'):
+                                zero_stage = 3
+                                break
+            except Exception:
+                # If we can't determine zero_stage, assume it's not ZeRO-3
+                zero_stage = 0
+            
+            if zero_stage == 3:
+                # For ZeRO-3, need to gather parameters before saving
+                # CRITICAL: All ranks must enter GatheredParameters context, not just rank 0!
+                # Otherwise, other ranks will hang waiting for gathering operations.
+                try:
+                    import deepspeed
+                    # All ranks enter the context - this is required for ZeRO-3 gathering
+                    # Only rank 0 will actually save, but all ranks must participate in gathering
+                    with deepspeed.zero.GatheredParameters(list(model.parameters()), modifier_rank=0):
+                        # Only rank 0 saves the model
+                        if rank == 0:
+                            model.save_pretrained(
+                                save_path,
+                                safe_serialization=False,  # Save as bin format
+                                max_shard_size="10GB"  # Shard large models if needed
+                            )
+                    # Wait for all ranks to exit the context before proceeding
+                    if dist.is_available() and dist.is_initialized():
+                        dist.barrier()
+                except Exception as e:
+                    # Fallback: if GatheredParameters fails, try direct save_pretrained
+                    # (should work if stage3_gather_16bit_weights_on_model_save is True in config)
+                    # Still need to ensure all ranks participate in the save operation
+                    if rank == 0:
+                        model.save_pretrained(
+                            save_path,
+                            safe_serialization=False,  # Save as bin format
+                            max_shard_size="10GB"  # Shard large models if needed
+                        )
+                    # All ranks wait for save to complete
+                    if dist.is_available() and dist.is_initialized():
+                        dist.barrier()
+            else:
+                # For ZeRO-0/1/2, save normally (but only on rank 0)
+                if rank == 0:
+                    model.save_pretrained(
+                        save_path,
+                        safe_serialization=False  # Save as bin format
+                    )
+                # Wait for rank 0 to finish saving
+                if dist.is_available() and dist.is_initialized():
+                    dist.barrier()
             
         else:
-            # For regular PyTorch model
-            self.model.save_pretrained(
-                save_path,
-                safe_serialization=True  # This ensures only safetensors format
-            )
+            # For regular PyTorch model, save on rank 0 only
+            if rank == 0:
+                self.model.save_pretrained(
+                    save_path,
+                    safe_serialization=False  # Save as bin format
+                )
+            # Wait for rank 0 to finish saving
+            if dist.is_available() and dist.is_initialized():
+                dist.barrier()
         
-        # Save tokenizer
-        self.tokenizer.save_pretrained(save_path)
+        # Save tokenizer (only on rank 0)
+        if rank == 0:
+            self.tokenizer.save_pretrained(save_path)
+        
+        # Final barrier to ensure all ranks wait for save to complete
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
 
     def load_model(self, load_path: str) -> None:
         """Load model

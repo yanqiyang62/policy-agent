@@ -1,5 +1,7 @@
 """GRPO trainer with pluggable logging backends (MLflow or TensorBoard)"""
 
+import asyncio
+import copy
 import gc
 import importlib.util
 import json
@@ -259,6 +261,7 @@ class GRPOTrainer:
         output_dir: str = "./outputs",
         logging_steps: int = 10,
         save_steps: int = 500,
+        save_at_steps: Optional[List[int]] = None,
         eval_steps: int = 500,
         max_length: int = 512,
         warmup_steps: int = 100,
@@ -278,6 +281,7 @@ class GRPOTrainer:
         rollout_use_vllm: bool = False,
         enable_thinking: bool = False,
         use_async_remote_vllm_rollout: bool = False,
+        sample_rollout_step: Optional[int] = None,  # Step interval for sampling rollout responses
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -307,6 +311,7 @@ class GRPOTrainer:
             console_logger: Console logger instance (optional, will create one if not provided)
             rollout_use_vllm: Whether to use vllm for rollout
             use_async_remote_vllm_rollout: Whether to use async rollout for remote vLLM or OpenAI API models
+            sample_rollout_step: Step interval for sampling rollout responses (None to disable)
             **kwargs: Other parameters
         """
         self.policy_model = policy_model
@@ -330,6 +335,7 @@ class GRPOTrainer:
         self.rollout_use_vllm = rollout_use_vllm
         self.enable_thinking = enable_thinking
         self.use_async_remote_vllm_rollout = use_async_remote_vllm_rollout
+        self.sample_rollout_step = sample_rollout_step
         
         # Use provided console logger or create a new one
         if console_logger is not None:
@@ -454,12 +460,14 @@ class GRPOTrainer:
             if udf is not None:
                 try:
                     total += float(udf(node, history))
-                except Exception:
+                except Exception as e:
+                    print(f'error in user reward function: {e}')
                     total += 0.0
             if rmodel is not None:
                 try:
                     total += float(rmodel(node, history))
-                except Exception:
+                except Exception as e:
+                    print(f'error in reward model function: {e}')
                     total += 0.0
             return total
 
@@ -491,34 +499,96 @@ class GRPOTrainer:
     def _log_rollout_conversation(
         self,
         root_node: DialogueNode,
-        conversation_history: List[List[Dict[str, str]]],
-        rewards: List[float],
         step: int,
     ) -> None:
-        """Log rollout conversation history to MLflow"""
+        """Log rollout conversation history from updated_root_nodes
+        
+        Extracts rollout information with shared history:
+        - Shared conversation messages (from root to first branching point)
+        - Multiple rollout branches (different children responses)
+        - Corresponding rewards for each branch
+        
+        Args:
+            root_node: Root node after rollout (contains children with rewards)
+            step: Training step
+        """
         if not self.log_rollout_history or not self.logger.enabled or self.rank != 0:
             return
 
+        if not root_node or not root_node.children:
+            return
+
+        # Find first branching point (where children diverge)
+        first_branch_node = root_node._find_first_branch_node()
+        
+        # Get shared history: from system to root_node (user) - complete history
+        # This includes system messages and all messages up to and including root_node
+        shared_history = root_node.get_conversation_history(
+            system_messages_key="system_messages_assistant"
+        )
+        # shared_history now contains: [system_msgs..., root_node message]
+        
+        # Get all leaf nodes for extracting branches
+        if first_branch_node is None:
+            # No branching: get all leaf nodes from root
+            leaf_nodes = root_node.get_leaf_nodes()
+        else:
+            # Get all leaf nodes from first branching point
+            leaf_nodes = first_branch_node.get_leaf_nodes()
+        
+        # Extract rollout branches: each branch contains only the divergent part (from first branch to leaf)
+        rollout_branches = []
+        for i, leaf_node in enumerate(leaf_nodes):
+            # Get path from leaf to root
+            path_to_root = leaf_node.get_path_to_root()
+            path_to_root.reverse()  # Reverse to get root->leaf order
+            
+            # Extract only the divergent part (from first_branch_node to leaf)
+            if first_branch_node is None:
+                # No branching: include all nodes from root to leaf
+                branch_nodes = path_to_root
+            else:
+                # Find first_branch_node in the path and get nodes from there to leaf
+                branch_start_idx = None
+                for idx, node in enumerate(path_to_root):
+                    if id(node) == id(first_branch_node):
+                        branch_start_idx = idx
+                        break
+                
+                if branch_start_idx is not None:
+                    # Get nodes from first_branch_node to leaf (inclusive)
+                    branch_nodes = path_to_root[branch_start_idx:]
+                else:
+                    # Fallback: use full path
+                    branch_nodes = path_to_root
+            
+            # Convert to conversation format (only divergent children responses)
+            branch_messages = [{"role": node.role, "content": node.message} for node in branch_nodes]
+            
+            # Get reward from leaf node metadata
+            reward = leaf_node.metadata.get(
+                "propagated_reward",
+                leaf_node.metadata.get("reward", 0.0)
+            )
+            
+            rollout_branches.append({
+                "branch_id": i,
+                "messages": branch_messages,  # Only divergent part (children responses)
+                "reward": reward,
+                "depth": leaf_node.depth,
+                "is_terminal": leaf_node.is_terminal,
+                "terminal_reason": leaf_node.terminal_reason,
+            })
+
+        # Build rollout data structure
         rollout_data = {
             "step": step,
             "epoch": self.epoch,
-            "root_message": root_node.message,
-            "root_role": root_node.role,
-            "conversations": [],
-            "rewards": rewards,
+            "shared_history": shared_history,  # Shared conversation (from root to first branch)
+            "num_branches": len(rollout_branches),
+            "rollout_branches": rollout_branches,  # Each branch contains only divergent children
             "timestamp": datetime.now().isoformat(),
         }
-
-        # Process each conversation branch
-        for i, (conversation, reward) in enumerate(zip(conversation_history, rewards)):
-            conv_data = {"branch_id": i, "reward": reward, "turns": []}
-
-            for turn in conversation:
-                conv_data["turns"].append(
-                    {"role": turn["role"], "content": turn["content"]}
-                )
-
-            rollout_data["conversations"].append(conv_data)
 
         # Store in memory
         self.rollout_history.append(rollout_data)
@@ -530,9 +600,82 @@ class GRPOTrainer:
 
         self.logger.log_artifact(rollout_file, f"rollouts/step_{step}")
 
-        # Clean up temporary file only for MLflow backend
-        if self._mlflow_enabled():
-            os.remove(rollout_file)
+        # # Clean up temporary file only for MLflow backend
+        # if self._mlflow_enabled():
+        #     os.remove(rollout_file)
+
+    def _sample_rollout_responses(
+        self,
+        train_root_nodes: List[DialogueNode],
+        num_turns: int = 3,
+        responses_per_turn: int = 2,
+        num_samples: int = 2,
+        **kwargs: Any,
+    ) -> None:
+        """Sample rollout responses to see how the current model answers.
+        
+        Args:
+            train_root_nodes: Training root nodes to sample from
+            num_turns: Number of dialogue turns per rollout
+            responses_per_turn: Number of responses per turn
+            num_samples: Number of samples to collect (default: 2)
+        """
+        if self.rank != 0 or not train_root_nodes:
+            return
+        
+        self.console_logger.info(f"\n[Step {self.global_step}] Sampling {num_samples} rollout responses...")
+        
+        # Randomly sample root nodes
+        sample_nodes = random.sample(train_root_nodes, min(num_samples, len(train_root_nodes)))
+        
+        for sample_idx, root_node in enumerate(sample_nodes):
+            try:
+                # Create a fresh copy of the root node to avoid modifying the original
+                sample_root = copy.deepcopy(root_node)
+                
+                # Execute rollout to see current model responses
+                updated_root, conversation_histories = self.rollout.rollout(
+                    root_node=sample_root,
+                    num_turns=num_turns,
+                    responses_per_turn=responses_per_turn,
+                    **kwargs,
+                )
+                
+                # Calculate rewards
+                asyncio.run(compute_rewards_from_tree(updated_root, self.reward_function))
+                
+                # Collect leaf node rewards
+                leaf_nodes = updated_root.get_leaf_nodes()
+                leaf_rewards = [leaf.metadata.get("reward", 0.0) for leaf in leaf_nodes]
+                
+                # Log the sampled responses
+                self.console_logger.info(f"\n--- Sample {sample_idx + 1}/{len(sample_nodes)} ---")
+                self.console_logger.info(f"Root message: {root_node.message[:200]}...")
+                self.console_logger.info(f"Number of conversation branches: {len(conversation_histories)}")
+                self.console_logger.info(f"Rewards: {[f'{r:.4f}' for r in leaf_rewards]}")
+                
+                # Log first conversation branch in detail
+                if conversation_histories:
+                    self.console_logger.info(f"\nConversation Branch 0:")
+                    for turn_idx, turn in enumerate(conversation_histories[0]):
+                        role_display = "🧑" if turn["role"] == "user" else "🤖"
+                        content_preview = turn["content"][:150] + "..." if len(turn["content"]) > 150 else turn["content"]
+                        self.console_logger.info(f"  {role_display} {turn['role'].title()}: {content_preview}")
+                
+                # Store in rollout history
+                if self.log_rollout_history:
+                    self._log_rollout_conversation(
+                        root_node=root_node,
+                        conversation_history=conversation_histories,
+                        rewards=leaf_rewards,
+                        step=self.global_step,
+                    )
+                    
+            except Exception as e:
+                self.console_logger.error(f"Error sampling rollout response {sample_idx + 1}: {e}")
+                continue
+        
+        self.console_logger.info("")  # Add blank line for readability
 
     def _log_reward_details(self, batch_data: List[Dict[str, Any]], step: int) -> None:
         """Log detailed reward information"""
@@ -776,6 +919,11 @@ class GRPOTrainer:
                 if eval_metrics:
                     self.logger.log_metrics(eval_metrics, step=self.global_step)
 
+            # Save model after each epoch
+            # For ZeRO-3, all ranks must participate (handled in _save_epoch_model)
+            # For non-ZeRO-3, only rank 0 saves (handled in _should_save_on_this_rank)
+            self._save_epoch_model(epoch)
+
             # Save best model (only on rank 0)
             if self.rank == 0:
                 current_reward = eval_metrics.get(
@@ -783,13 +931,13 @@ class GRPOTrainer:
                 )
                 if current_reward > self.best_reward:
                     self.best_reward = current_reward
-                    self._save_best_model()
+                #     self._save_best_model()
 
-                    # Log best reward
-                    if self.logger.enabled:
-                        self.logger.log_metrics(
-                            {"best_reward": float(self.best_reward)}, step=self.global_step
-                        )
+                #     # Log best reward
+                #     if self.logger.enabled:
+                #         self.logger.log_metrics(
+                #             {"best_reward": float(self.best_reward)}, step=self.global_step
+                #         )
             
             # Check early stopping (all ranks need to check)
             current_reward = eval_metrics.get(
@@ -816,19 +964,18 @@ class GRPOTrainer:
                 
                 break
 
-            # Periodic checkpoint saving (only on rank 0)
-            if (epoch + 1) % max(1, num_epochs // 5) == 0 and self.rank == 0:
-                #self._save_checkpoint(f"epoch_{epoch + 1}")
-                pass
+
 
         total_time = time.time() - start_time
         self.console_logger.info(f"\nTraining completed! Total time: {total_time:.2f} seconds")
 
-        # Save final model and artifacts (only on rank 0)
-        if self.rank == 0:
-            self._save_final_model()
+        # Save final model and artifacts
+        # For ZeRO-3, all ranks must participate (handled in _save_final_model)
+        # For non-ZeRO-3, only rank 0 saves (handled in _should_save_on_this_rank)
+        self._save_final_model()
 
-            # Log final artifacts
+        # Log final artifacts (only on rank 0)
+        if self.rank == 0:
             if self.logger.enabled:
                 self._log_final_artifacts()
 
@@ -878,6 +1025,9 @@ class GRPOTrainer:
         epoch_rewards = []
         epoch_kl_losses = []
         epoch_policy_losses = []
+
+        # Store train_root_nodes for sampling during training
+        self._current_train_root_nodes = train_root_nodes
 
         # Process training data in batches
         random.shuffle(train_root_nodes)
@@ -1033,20 +1183,14 @@ class GRPOTrainer:
                 continue
 
             # Log rollout history (only on rank 0)
-            if batch_idx == 0 and self.rank == 0:  # Log first batch of each epoch
-                for i, root_node in enumerate(batch_root_nodes):
-                    if i < len(batch_data):
-                        # Extract conversation history from batch data
-                        conv_histories = []
-                        rewards = []
-                        for item in batch_data:
-                            if item.get("root_node_id") == id(root_node):
-                                conv_histories.append(item["conversation_history"])
-                                rewards.append(item["reward"])
-
-                        if conv_histories:
+            if self.log_rollout_history and self.sample_rollout_step is not None and self.global_step % self.sample_rollout_step == 0 and self.rank == 0:
+                if local_updated_root_nodes is not None:
+                    # Log rollout results from updated_root_nodes
+                    # Each root_node contains children nodes (rollout branches) with rewards
+                    for root_node in local_updated_root_nodes:
+                        if root_node and root_node.children:
                             self._log_rollout_conversation(
-                                root_node, conv_histories, rewards, self.global_step
+                                root_node, self.global_step
                             )
 
             # Log reward details (only on rank 0)
@@ -1058,13 +1202,71 @@ class GRPOTrainer:
             epoch_rewards.extend(rewards)            
             # Prepare training batch
             training_batch = self.data_collator(batch_data, enable_thinking=self.enable_thinking)
-
+            
             # Move to GPU
             for key in training_batch:
                 if isinstance(training_batch[key], torch.Tensor):
                     training_batch[key] = training_batch[key].to(
                         self.policy_model.device
                     )
+
+            # # ###### batch token statistics ######
+            # # Statistics token count for this batch (prompt vs completion)
+            # # NOTE: Statistics are computed AFTER moving to GPU to avoid any potential issues
+            # # with device placement or triggering unexpected computations
+            # if "input_ids" in training_batch and isinstance(training_batch["input_ids"], torch.Tensor):
+            #     with torch.no_grad():  # Ensure no gradient computation is triggered
+            #         input_ids = training_batch["input_ids"]
+            #         attention_mask = training_batch.get("attention_mask")
+            #         labels = training_batch.get("labels")
+            #         batch_size = input_ids.shape[0]
+                    
+            #         # Get attention mask if available
+            #         if attention_mask is None or not isinstance(attention_mask, torch.Tensor):
+            #             attention_mask = (input_ids != 0).long()  # Assume pad_token_id=0
+                    
+            #         # Calculate prompt and completion lengths using labels
+            #         # labels == -100 means prompt tokens, labels != -100 means completion tokens
+            #         # Total length per sample (excluding padding)
+            #         total_lengths_tensor = attention_mask.sum(dim=1).float()
+                    
+            #         if labels is not None and isinstance(labels, torch.Tensor):
+            #             # Prompt tokens: labels == -100 and not padding
+            #             prompt_mask = (labels == -100) & (attention_mask == 1)
+            #             prompt_lengths_tensor = prompt_mask.sum(dim=1).float()
+                        
+            #             # Completion tokens: labels != -100 and not padding
+            #             completion_mask = (labels != -100) & (attention_mask == 1)
+            #             completion_lengths_tensor = completion_mask.sum(dim=1).float()
+            #         else:
+            #             # Fallback: if no labels, can't distinguish prompt/completion
+            #             prompt_lengths_tensor = torch.zeros(batch_size, dtype=torch.float, device=input_ids.device)
+            #             completion_lengths_tensor = total_lengths_tensor.clone()
+                    
+            #         # Calculate statistics
+            #         total_prompt_tokens = prompt_lengths_tensor.sum().item()
+            #         total_completion_tokens = completion_lengths_tensor.sum().item()
+            #         total_all_tokens = total_lengths_tensor.sum().item()
+                    
+            #         avg_prompt_len = prompt_lengths_tensor.mean().item()
+            #         avg_completion_len = completion_lengths_tensor.mean().item()
+            #         avg_total_len = total_lengths_tensor.mean().item()
+                    
+            #         max_prompt_len = prompt_lengths_tensor.max().item()
+            #         max_completion_len = completion_lengths_tensor.max().item()
+            #         max_total_len = total_lengths_tensor.max().item()
+                    
+            #         min_prompt_len = prompt_lengths_tensor.min().item()
+            #         min_completion_len = completion_lengths_tensor.min().item()
+            #         min_total_len = total_lengths_tensor.min().item()
+                    
+            #         # Log detailed token statistics
+            #         self.console_logger.info(
+            #             f"[Batch Token Stats] Step: {self.global_step}, Batch Size: {batch_size}\n"
+            #             f"  Total: {total_all_tokens} tokens (avg: {avg_total_len:.1f}, max: {max_total_len}, min: {min_total_len})\n"
+            #             f"  Prompt: {total_prompt_tokens} tokens (avg: {avg_prompt_len:.1f}, max: {max_prompt_len}, min: {min_prompt_len})\n"
+            #             f"  Completion: {total_completion_tokens} tokens (avg: {avg_completion_len:.1f}, max: {max_completion_len}, min: {min_completion_len})"
+            #         )
 
 
             # Compute old logprobs for each response
@@ -1149,6 +1351,16 @@ class GRPOTrainer:
             # Log training step (only on rank 0)
             if self.global_step % self.logging_steps == 0 and self.rank == 0:
                 self._log_training_step(loss_outputs, rewards)
+            
+
+            # Save checkpoint every save_steps
+            # For ZeRO-3, all ranks must participate (handled in _save_checkpoint)
+            # For non-ZeRO-3, only rank 0 saves (handled in _should_save_on_this_rank)
+            if self.global_step % self.save_steps == 0:
+                checkpoint_tag = f"step_{self.global_step}"
+                self._save_checkpoint(tag=checkpoint_tag)
+                if self.rank == 0:
+                    self.console_logger.info(f"Model saved at step {self.global_step}")
 
             # Clean up GPU memory after each batch
             del batch_data, training_batch, old_logprobs, current_logprobs, loss_outputs
@@ -1253,7 +1465,7 @@ class GRPOTrainer:
                 )
 
                 # Calculate rewards
-                compute_rewards_from_tree(updated_root, self.reward_function)
+                asyncio.run(compute_rewards_from_tree(updated_root, self.reward_function))
 
                 # Collect leaf node rewards
                 leaf_nodes = updated_root.get_leaf_nodes()
@@ -1327,77 +1539,111 @@ class GRPOTrainer:
                 )
         self.console_logger.info("\n" + "=" * 50)
 
+    def _is_zero3(self) -> bool:
+        """Check if ZeRO-3 is enabled"""
+        if not self.deepspeed_config:
+            return False
+        zero_stage = self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)
+        return zero_stage == 3
+    
+    def _should_save_on_this_rank(self) -> bool:
+        """Check if save operation should be called on this rank.
+        
+        For ZeRO-3, all ranks must participate in save_model (for parameter gathering),
+        but only rank 0 actually saves files.
+        For non-ZeRO-3, only rank 0 saves.
+        """
+        if self._is_zero3():
+            # ZeRO-3: All ranks must participate (gathering happens in save_model)
+            return True
+        else:
+            # Non-ZeRO-3: Only rank 0 saves
+            return self.rank == 0
+
     def _save_checkpoint(self, tag: str = "latest") -> None:
-        """Save checkpoint with logging"""
+        """Save model bin file only (no checkpoint, optimizer state, etc.)"""
+        # For ZeRO-3, all ranks must call this, but save_model handles the actual saving logic
+        if not self._should_save_on_this_rank():
+            return
 
         checkpoint_dir = os.path.join(self.output_dir, "checkpoints")
-
-        if self.deepspeed_engine:
-            client_state = {
-                "global_step": self.global_step,
-                "epoch": self.epoch,
-                "best_reward": self.best_reward,
-                "training_history": self.training_history,
-            }
-            save_deepspeed_checkpoint(
-                self.deepspeed_engine, checkpoint_dir, tag, client_state
-            )
-        else:
-            # Standard PyTorch save
-            checkpoint_path = os.path.join(checkpoint_dir, f"checkpoint_{tag}")
+        checkpoint_path = os.path.join(checkpoint_dir, f"checkpoint_{tag}")
+        if self.rank == 0:
             os.makedirs(checkpoint_path, exist_ok=True)
-
-            self.policy_model.save_model(checkpoint_path)
-
-            # Save training state
-            state_dict = {
-                "global_step": self.global_step,
-                "epoch": self.epoch,
-                "best_reward": self.best_reward,
-                "training_history": self.training_history,
-            }
-            torch.save(state_dict, os.path.join(checkpoint_path, "training_state.pt"))
-
-        # Skip MLflow checkpoint logging to avoid uploading large model files
-        # if self.logger.enabled:
-            # self.logger.log_artifact(checkpoint_dir, f"checkpoints/{tag}")
-
-        self.console_logger.info(f"Checkpoint saved: {tag}")
+        
+        # Only save model bin file (no DeepSpeed checkpoint, no training state, etc.)
+        # save_model handles ZeRO-3 gathering internally
+        self.policy_model.save_model(checkpoint_path)
+        
+        if self.rank == 0:
+            self.console_logger.info(f"Model saved: {tag}")
 
     def _save_best_model(self) -> None:
         """Save best model with logging"""
+        # For ZeRO-3, all ranks must call this, but save_model handles the actual saving logic
+        if not self._should_save_on_this_rank():
+            return
+
         best_model_dir = os.path.join(self.output_dir, "best_model")
+        if self.rank == 0:
+            os.makedirs(best_model_dir, exist_ok=True)
+        
         self.policy_model.save_model(best_model_dir)
 
         # Skip MLflow model logging to avoid uploading large model files each epoch
-        if self.logger.enabled:
+        if self.logger.enabled and self.rank == 0:
             self.logger.log_artifact(best_model_dir, "best_model")
 
-        self.console_logger.info(f"Best model saved (reward: {self.best_reward:.4f})")
+        if self.rank == 0:
+            self.console_logger.info(f"Best model saved (reward: {self.best_reward:.4f})")
+
+    def _save_epoch_model(self, epoch: int) -> None:
+        """Save model for each epoch with logging"""
+        # For ZeRO-3, all ranks must call this, but save_model handles the actual saving logic
+        if not self._should_save_on_this_rank():
+            return
+
+        epoch_model_dir = os.path.join(self.output_dir, f"epoch_{epoch + 1}")
+        if self.rank == 0:
+            os.makedirs(epoch_model_dir, exist_ok=True)
+        
+        self.policy_model.save_model(epoch_model_dir)
+        
+        if self.rank == 0:
+            self.console_logger.info(f"Epoch {epoch + 1} model saved to {epoch_model_dir}")
 
     def _save_final_model(self) -> None:
         """Save final model and artifacts"""
+        # For ZeRO-3, all ranks must call this, but save_model handles the actual saving logic
+        if not self._should_save_on_this_rank():
+            return
+
         final_model_dir = os.path.join(self.output_dir, "final_model")
+        if self.rank == 0:
+            os.makedirs(final_model_dir, exist_ok=True)
+        
         self.policy_model.save_model(final_model_dir)
 
-        # Save complete training history
-        history_path = os.path.join(self.output_dir, "training_history.json")
-        with open(history_path, "w", encoding="utf-8") as f:
-            json.dump(self.training_history, f, indent=2, ensure_ascii=False)
+        # Save complete training history (only on rank 0)
+        if self.rank == 0:
+            history_path = os.path.join(self.output_dir, "training_history.json")
+            with open(history_path, "w", encoding="utf-8") as f:
+                json.dump(self.training_history, f, indent=2, ensure_ascii=False)
 
-        # Save rollout history
-        if self.rollout_history:
-            rollout_history_path = os.path.join(self.output_dir, "rollout_history.json")
-            with open(rollout_history_path, "w", encoding="utf-8") as f:
-                json.dump(self.rollout_history, f, indent=2, ensure_ascii=False)
+            # Save rollout history
+            if self.rollout_history:
+                rollout_history_path = os.path.join(self.output_dir, "rollout_history.json")
+                with open(rollout_history_path, "w", encoding="utf-8") as f:
+                    json.dump(self.rollout_history, f, indent=2, ensure_ascii=False)
 
-        # Save reward history
-        if self.reward_history:
-            reward_history_path = os.path.join(self.output_dir, "reward_history.json")
-            with open(reward_history_path, "w", encoding="utf-8") as f:
-                json.dump(self.reward_history, f, indent=2, ensure_ascii=False)
+            # Save reward history
+            if self.reward_history:
+                reward_history_path = os.path.join(self.output_dir, "reward_history.json")
+                with open(reward_history_path, "w", encoding="utf-8") as f:
+                    json.dump(self.reward_history, f, indent=2, ensure_ascii=False)
 
-        self.console_logger.info(f"Final model and training history saved to: {self.output_dir}")
+        if self.rank == 0:
+            self.console_logger.info(f"Final model and training history saved to: {self.output_dir}")
 
     def _log_final_artifacts(self) -> None:
         """Log final artifacts to MLflow"""

@@ -232,7 +232,7 @@ def _execute_rollout_batch_sync(
         
         # Compute rewards bottom-up so we can propagate to the first assistant turn
         if reward_function is not None:
-            compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
+            asyncio.run(compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True))
         
         updated_root_nodes.append(updated_root)
     
@@ -258,9 +258,13 @@ async def _execute_rollout_batch_async(
         **rollout_kwargs,
     )
     # 计算奖励并自底向上传播到第一层（与同步路径一致）
+    # 批量计算所有树的 rewards，使用 async 批量处理
     if reward_function is not None:
-        for updated_root in batch_results:
+        tasks = [
             compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
+            for updated_root in batch_results
+        ]
+        await asyncio.gather(*tasks)
     return batch_results
 
 
@@ -360,42 +364,114 @@ def create_training_batch(
     return batch_data
 
 
-def compute_rewards_from_tree(
+async def compute_rewards_from_tree(
     root_node: DialogueNode,
     reward_function: callable,
     propagate_rewards: bool = True
 ) -> None:
-    """Calculate rewards for all nodes in the tree
+    """Calculate rewards for all nodes in the tree using BFS with async batch processing
     
     Args:
         root_node: Root node
         reward_function: Reward calculation function (node, conversation_history) -> float
+                         If reward_function has a batch version (e.g., batch_xxx), it will be used
         propagate_rewards: Whether to propagate rewards upward to parent nodes
     """
+    import inspect
     
-    def _compute_recursive(node: DialogueNode) -> float:
-        # Calculate reward for current node
-        conversation_history = node.get_conversation_history()
-        reward = reward_function(node, conversation_history)
-        node.metadata["reward"] = reward
+    # Check if reward_function has a batch version
+    # Look for batch_xxx function in the same module or check if reward_function supports batch
+    batch_reward_fn = None
+    reward_fn_module = inspect.getmodule(reward_function)
+    if reward_fn_module:
+        fn_name = reward_function.__name__
+        # Try to find batch_xxx version first
+        batch_name = f"batch_{fn_name}"
+        if hasattr(reward_fn_module, batch_name):
+            batch_reward_fn = getattr(reward_fn_module, batch_name)
+        # If reward_function itself is a batch function (starts with batch_),
+        # check if it's async and accepts a list of nodes
+        elif fn_name.startswith('batch_'):
+            sig = inspect.signature(reward_function)
+            # Check if first parameter suggests it accepts a list
+            params = list(sig.parameters.values())
+            if params and ('list' in str(params[0].annotation) or 'List' in str(params[0].annotation) or inspect.iscoroutinefunction(reward_function)):
+                batch_reward_fn = reward_function
+    
+    # Collect all nodes by level using BFS
+    nodes_by_level = []
+    queue = [(root_node, 0)]  # (node, level)
+    visited = set()
+    max_level = 0
+    
+    while queue:
+        node, level = queue.pop(0)
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
         
-        # Recursively process child nodes
-        child_rewards = []
+        # Extend nodes_by_level if needed
+        while len(nodes_by_level) <= level:
+            nodes_by_level.append([])
+        
+        nodes_by_level[level].append(node)
+        max_level = max(max_level, level)
+        
+        # Add children to queue
         for child in node.children:
-            child_reward = _compute_recursive(child)
-            child_rewards.append(child_reward)
-        
-        # If reward propagation is enabled, use average of child rewards
-        if propagate_rewards and child_rewards:
-            # Include current node's reward in propagation calculation
-            all_rewards = [reward] + child_rewards
-            propagated_reward = sum(all_rewards) / len(all_rewards)
-            node.metadata["propagated_reward"] = propagated_reward
-            return propagated_reward
-        else:
-            return reward
+            queue.append((child, level + 1))
     
-    _compute_recursive(root_node)
+    # Process nodes from bottom to top (for propagation)
+    # First, compute rewards for all nodes at each level
+    for level in range(max_level + 1):
+        nodes = nodes_by_level[level]
+        if not nodes:
+            continue
+        
+        # Compute rewards for this level using batch async
+        if batch_reward_fn and inspect.iscoroutinefunction(batch_reward_fn):
+            # Use batch async function
+            rewards = await batch_reward_fn(nodes)
+        else:
+            # Wrap single reward function calls in async and batch them
+            async def _compute_single_reward(node):
+                conversation_history = node.get_conversation_history()
+                if inspect.iscoroutinefunction(reward_function):
+                    return await reward_function(node, conversation_history)
+                else:
+                    # Run sync function in executor to avoid blocking
+                    loop = asyncio.get_event_loop()
+                    return await loop.run_in_executor(
+                        None, reward_function, node, conversation_history
+                    )
+            
+            # Batch compute all rewards for this level
+            tasks = [_compute_single_reward(node) for node in nodes]
+            rewards = await asyncio.gather(*tasks)
+        
+        # Store rewards in node metadata
+        for node, reward in zip(nodes, rewards):
+            node.metadata["reward"] = reward
+    
+    # Propagate rewards upward if enabled
+    if propagate_rewards:
+        # Process from bottom to top
+        for level in range(max_level, -1, -1):
+            nodes = nodes_by_level[level]
+            for node in nodes:
+                if not node.children:
+                    # Leaf node: no propagation needed
+                    node.metadata["propagated_reward"] = node.metadata.get("reward", 0.0)
+                else:
+                    # Compute propagated reward from children
+                    child_rewards = [
+                        child.metadata.get("propagated_reward", child.metadata.get("reward", 0.0))
+                        for child in node.children
+                    ]
+                    node_reward = node.metadata.get("reward", 0.0)
+                    all_rewards = [node_reward] + child_rewards
+                    propagated_reward = sum(all_rewards) / len(all_rewards)
+                    node.metadata["propagated_reward"] = propagated_reward
 
 
 def create_comparison_pairs(
