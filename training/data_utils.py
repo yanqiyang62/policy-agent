@@ -79,7 +79,8 @@ class RolloutDataCollator:
             else:
                 old_logprobs_list.append(None)
         
-        # Encode full sequences (including response)
+        # Encode full sequences (including response) with truncation
+        # Truncation is done here in data_collator, not in rollout
         full_encodings = self.tokenizer(
             full_texts,
             return_tensors="pt",
@@ -91,13 +92,16 @@ class RolloutDataCollator:
         prompt_encodings = self.tokenizer(
             input_texts,
             max_length=self.max_length,
+            truncation=False,  # Don't truncate prompts, only truncate full sequences
         )
         
         # Create labels (target sequences for loss calculation)
         labels = full_encodings.input_ids.clone()
         # Mask out the prompt tokens for labels
+        prompt_lens = []
         for i, prompt_ids in enumerate(prompt_encodings.input_ids):
             prompt_len = len(prompt_ids)
+            prompt_lens.append(prompt_len)
             labels[i, :prompt_len] = -100
         
         # Store formatted prompts for response logprob computation during training
@@ -109,15 +113,47 @@ class RolloutDataCollator:
             old_logprobs_list.append(item.get("old_logprobs"))
         
         # Process old logprobs from rollout time
+        # Align old_logprobs with truncated completion length
+        # Since truncation happens here, we need to align old_logprobs to match
         old_logprobs = None
         if any(olp is not None for olp in old_logprobs_list):
-            valid_old_logprobs = [olp for olp in old_logprobs_list if olp is not None]
-            if valid_old_logprobs:
-                old_logprobs = pad_sequence(
-                    valid_old_logprobs, 
-                    batch_first=True, 
-                    padding_value=0.0
-                )
+            batch_size = len(full_encodings.input_ids)
+            aligned_old_logprobs = []
+            
+            for i in range(batch_size):
+                olp = old_logprobs_list[i]
+                
+                # Calculate completion length after truncation
+                # completion_length = total_length - prompt_length
+                total_len = full_encodings.input_ids[i].shape[0]
+                prompt_len = prompt_lens[i]
+                completion_len = total_len - prompt_len
+                
+                if olp is not None:
+                    # Convert to tensor if needed
+                    if not isinstance(olp, torch.Tensor):
+                        olp = torch.tensor(olp, dtype=torch.float32)
+                    
+                    # Truncate or pad old_logprobs to match completion length
+                    if len(olp) > completion_len:
+                        # Truncate: take first completion_len tokens
+                        olp_aligned = olp[:completion_len]
+                    else:
+                        # Pad: pad to completion_len
+                        padding = torch.zeros(completion_len - len(olp), dtype=olp.dtype, device=olp.device)
+                        olp_aligned = torch.cat([olp, padding])
+                    
+                    aligned_old_logprobs.append(olp_aligned)
+                else:
+                    # No old_logprobs for this sample, create zero tensor
+                    aligned_old_logprobs.append(torch.zeros(completion_len, dtype=torch.float32))
+            
+            # Pad all old_logprobs to same length for batching
+            old_logprobs = pad_sequence(
+                aligned_old_logprobs,
+                batch_first=True,
+                padding_value=0.0
+            )
         
         result = {
             "input_ids": full_encodings.input_ids,
@@ -232,7 +268,16 @@ def _execute_rollout_batch_sync(
         
         # Compute rewards bottom-up so we can propagate to the first assistant turn
         if reward_function is not None:
-            asyncio.run(compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True))
+            gamma = float(rollout_kwargs.get("propagation_gamma", 0.5))
+            reward_batch_limit = int(rollout_kwargs.get("reward_batch_limit", 80))
+            asyncio.run(compute_rewards_from_tree(
+                updated_root,
+                reward_function,
+                propagate_rewards=True,
+                gamma=gamma,
+                reward_batch_limit=reward_batch_limit,
+                use_orm=bool(rollout_kwargs.get("use_orm", False))
+            ))
         
         updated_root_nodes.append(updated_root)
     
@@ -260,8 +305,17 @@ async def _execute_rollout_batch_async(
     # 计算奖励并自底向上传播到第一层（与同步路径一致）
     # 批量计算所有树的 rewards，使用 async 批量处理
     if reward_function is not None:
+        gamma = float(rollout_kwargs.get("propagation_gamma", 0.5))
+        reward_batch_limit = int(rollout_kwargs.get("reward_batch_limit", 80))
         tasks = [
-            compute_rewards_from_tree(updated_root, reward_function, propagate_rewards=True)
+            compute_rewards_from_tree(
+                updated_root,
+                reward_function,
+                propagate_rewards=True,
+                gamma=gamma,
+                reward_batch_limit=reward_batch_limit,
+                use_orm=bool(rollout_kwargs.get("use_orm", False))
+            )
             for updated_root in batch_results
         ]
         await asyncio.gather(*tasks)
@@ -283,12 +337,13 @@ def parse_rollout_data(
     """
     batch_data = []
     
-    for group_id, updated_root in enumerate(updated_root_nodes):
+    for fallback_gid, updated_root in enumerate(updated_root_nodes):
         # Collect first assistant responses (children of root) and attach propagated rewards
         first_assistant_nodes = [child for child in (updated_root.children or []) if child.role == "assistant"]
         # Fallback: if no assistant child exists, skip this root
         if not first_assistant_nodes:
             continue
+        group_id = updated_root.metadata.get("group_id", fallback_gid)
         for first_reply_node in first_assistant_nodes:
             # Conversation up to and including the first assistant reply.
             # Use assistant-oriented system messages for policy training.
@@ -367,7 +422,10 @@ def create_training_batch(
 async def compute_rewards_from_tree(
     root_node: DialogueNode,
     reward_function: callable,
-    propagate_rewards: bool = True
+    propagate_rewards: bool = True,
+    gamma: float = 0.5,
+    reward_batch_limit: int = 80,
+    use_orm: bool = False
 ) -> None:
     """Calculate rewards for all nodes in the tree using BFS with async batch processing
     
@@ -376,6 +434,9 @@ async def compute_rewards_from_tree(
         reward_function: Reward calculation function (node, conversation_history) -> float
                          If reward_function has a batch version (e.g., batch_xxx), it will be used
         propagate_rewards: Whether to propagate rewards upward to parent nodes
+        gamma: Weight for current node reward when propagating; child-mean weight is (1 - gamma)
+        reward_batch_limit: Maximum parallel batch size when computing rewards for nodes (default 80)
+        use_orm: If True, additionally compute ORM reward only at leaf nodes
     """
     import inspect
     
@@ -421,37 +482,65 @@ async def compute_rewards_from_tree(
         for child in node.children:
             queue.append((child, level + 1))
     
-    # Process nodes from bottom to top (for propagation)
-    # First, compute rewards for all nodes at each level
-    for level in range(max_level + 1):
-        nodes = nodes_by_level[level]
-        if not nodes:
-            continue
-        
-        # Compute rewards for this level using batch async
+
+
+    
+    # Compute base rewards for all nodes concurrently (no per-level waiting)
+    all_nodes: List[DialogueNode] = [n for level_nodes in nodes_by_level for n in level_nodes]
+    if not use_orm and all_nodes:
+        rewards_all: List[float] = []
         if batch_reward_fn and inspect.iscoroutinefunction(batch_reward_fn):
-            # Use batch async function
-            rewards = await batch_reward_fn(nodes)
+            # Chunked batch calls to batch_reward_fn
+            for i in range(0, len(all_nodes), max(1, reward_batch_limit)):
+                chunk = all_nodes[i:i + max(1, reward_batch_limit)]
+                chunk_rewards = await batch_reward_fn(chunk)
+                rewards_all.extend(chunk_rewards)
         else:
-            # Wrap single reward function calls in async and batch them
+            # Chunked parallel execution to cap concurrency
             async def _compute_single_reward(node):
                 conversation_history = node.get_conversation_history()
                 if inspect.iscoroutinefunction(reward_function):
                     return await reward_function(node, conversation_history)
                 else:
-                    # Run sync function in executor to avoid blocking
                     loop = asyncio.get_event_loop()
                     return await loop.run_in_executor(
                         None, reward_function, node, conversation_history
                     )
-            
-            # Batch compute all rewards for this level
-            tasks = [_compute_single_reward(node) for node in nodes]
-            rewards = await asyncio.gather(*tasks)
-        
-        # Store rewards in node metadata
-        for node, reward in zip(nodes, rewards):
+            for i in range(0, len(all_nodes), max(1, reward_batch_limit)):
+                chunk = all_nodes[i:i + max(1, reward_batch_limit)]
+                tasks = [_compute_single_reward(node) for node in chunk]
+                chunk_rewards = await asyncio.gather(*tasks)
+                rewards_all.extend(chunk_rewards)
+        for node, reward in zip(all_nodes, rewards_all):
             node.metadata["reward"] = reward
+    
+    # If ORM flag is enabled, compute ORM rewards only for final-level nodes and store separately
+    if use_orm and all_nodes:
+        final_level_nodes: List[DialogueNode] = nodes_by_level[max_level] if nodes_by_level else []
+        if final_level_nodes:
+            orm_rewards: List[float] = []
+            if batch_reward_fn and inspect.iscoroutinefunction(batch_reward_fn):
+                for i in range(0, len(final_level_nodes), max(1, reward_batch_limit)):
+                    chunk = final_level_nodes[i:i + max(1, reward_batch_limit)]
+                    chunk_rewards = await batch_reward_fn(chunk)
+                    orm_rewards.extend(chunk_rewards)
+            else:
+                async def _compute_leaf_reward(node):
+                    conversation_history = node.get_conversation_history()
+                    if inspect.iscoroutinefunction(reward_function):
+                        return await reward_function(node, conversation_history)
+                    else:
+                        loop = asyncio.get_event_loop()
+                        return await loop.run_in_executor(
+                            None, reward_function, node, conversation_history
+                        )
+                for i in range(0, len(final_level_nodes), max(1, reward_batch_limit)):
+                    chunk = final_level_nodes[i:i + max(1, reward_batch_limit)]
+                    tasks = [_compute_leaf_reward(node) for node in chunk]
+                    chunk_rewards = await asyncio.gather(*tasks)
+                    orm_rewards.extend(chunk_rewards)
+            for node, reward in zip(final_level_nodes, orm_rewards):
+                node.metadata["orm_reward"] = reward
     
     # Propagate rewards upward if enabled
     if propagate_rewards:
@@ -461,17 +550,30 @@ async def compute_rewards_from_tree(
             for node in nodes:
                 if not node.children:
                     # Leaf node: no propagation needed
-                    node.metadata["propagated_reward"] = node.metadata.get("reward", 0.0)
+                    # For user nodes, reward is always 0, so propagated_reward should also be 0
+                    if node.role == "user":
+                        node.metadata["propagated_reward"] = 0.0
+                    else:
+                        node.metadata["propagated_reward"] = node.metadata.get("reward", 0.0)
                 else:
-                    # Compute propagated reward from children
+                    # Compute propagated reward with weighted mix of current node and children mean
                     child_rewards = [
-                        child.metadata.get("propagated_reward", child.metadata.get("reward", 0.0))
+                        child.metadata.get("propagated_reward", 0.0)
                         for child in node.children
                     ]
                     node_reward = node.metadata.get("reward", 0.0)
-                    all_rewards = [node_reward] + child_rewards
-                    propagated_reward = sum(all_rewards) / len(all_rewards)
-                    node.metadata["propagated_reward"] = propagated_reward
+                    if child_rewards:
+                        child_mean = sum(child_rewards) / len(child_rewards)
+                    else:
+                        raise ValueError(f"No children for node {node.id}")
+                    # Weighted combination: gamma * current + (1 - gamma) * child_mean
+                    if node.role == "assistant":
+                        propagated_reward = gamma * node_reward + (1.0 - gamma) * child_mean
+                        node.metadata["propagated_reward"] = propagated_reward
+                    elif node.role == "user":
+                        # User nodes always propagate from children (their own reward is 0)
+                        propagated_reward = child_mean
+                        node.metadata["propagated_reward"] = propagated_reward
 
 
 def create_comparison_pairs(

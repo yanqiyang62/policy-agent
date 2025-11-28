@@ -294,6 +294,8 @@ class GRPOTrainerFSDP:
         console_logger: Optional[ConsoleLogger] = None,
         rollout_use_vllm: bool = False,
         learning_rate: float = 5e-5,
+        propagation_gamma: float = 0.5,
+        reward_batch_limit: int = 80,
         **kwargs: Any,
     ):
         """Initialize GRPO trainer with FSDP support"""
@@ -317,6 +319,8 @@ class GRPOTrainerFSDP:
         self.world_size = world_size
         self.rollout_use_vllm = rollout_use_vllm
         self.learning_rate = learning_rate
+        self.propagation_gamma = float(propagation_gamma)
+        self.reward_batch_limit = int(reward_batch_limit)
         self.warmup_steps = warmup_steps
         self.weight_decay = weight_decay
         self.lr_scheduler_type = lr_scheduler_type
@@ -1015,6 +1019,8 @@ class GRPOTrainerFSDP:
                         num_turns=num_turns,
                         responses_per_turn=responses_per_turn,
                         reward_function=self.reward_function,
+                        propagation_gamma=self.propagation_gamma,
+                        reward_batch_limit=self.reward_batch_limit,
                         **kwargs,
                     )
 
@@ -1043,6 +1049,8 @@ class GRPOTrainerFSDP:
                     num_turns=num_turns,
                     responses_per_turn=responses_per_turn,
                     reward_function=self.reward_function,
+                    propagation_gamma=self.propagation_gamma,
+                    reward_batch_limit=self.reward_batch_limit,
                     **kwargs,
                 )
 
@@ -1224,7 +1232,13 @@ class GRPOTrainerFSDP:
                 )
 
                 # Calculate rewards
-                asyncio.run(compute_rewards_from_tree(updated_root, self.reward_function))
+                asyncio.run(compute_rewards_from_tree(
+                    updated_root,
+                    self.reward_function,
+                    propagate_rewards=True,
+                    gamma=self.propagation_gamma,
+                    reward_batch_limit=self.reward_batch_limit
+                ))
 
                 # Collect leaf node rewards
                 leaf_nodes = updated_root.get_leaf_nodes()

@@ -10,7 +10,7 @@ import random
 import shutil
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -25,7 +25,7 @@ from models.openai_model import OpenAIModel
 from rollouts.base import BaseRollout
 from rollouts.dialogue_node import DialogueNode
 from training.logger import ConsoleLogger
-
+from torch.cuda import _memory_viz as mv
 from .data_utils import (
     RolloutDataCollator,
     compute_rewards_from_tree,
@@ -282,6 +282,12 @@ class GRPOTrainer:
         enable_thinking: bool = False,
         use_async_remote_vllm_rollout: bool = False,
         sample_rollout_step: Optional[int] = None,  # Step interval for sampling rollout responses
+        compute_entropy: bool = True,  # Whether to compute and log entropy
+        propagation_gamma: float = 0.5,
+        reward_batch_limit: int = 80,
+        group_size: Optional[int] = None,
+        global_batch_size: Optional[int] = None,
+        sample_per_rank_size: Optional[int] = None,
         **kwargs: Any,
     ):
         """Initialize GRPO trainer
@@ -312,6 +318,10 @@ class GRPOTrainer:
             rollout_use_vllm: Whether to use vllm for rollout
             use_async_remote_vllm_rollout: Whether to use async rollout for remote vLLM or OpenAI API models
             sample_rollout_step: Step interval for sampling rollout responses (None to disable)
+            compute_entropy: Whether to compute and log entropy for policy model responses
+            group_size: Number of responses/trajectories per prompt used for GRPO grouping
+            global_batch_size: Total number of responses per optimization step across all ranks
+            sample_per_rank_size: Number of responses assigned to each rank (must divide global_batch_size)
             **kwargs: Other parameters
         """
         self.policy_model = policy_model
@@ -336,6 +346,17 @@ class GRPOTrainer:
         self.enable_thinking = enable_thinking
         self.use_async_remote_vllm_rollout = use_async_remote_vllm_rollout
         self.sample_rollout_step = sample_rollout_step
+        self.compute_entropy = compute_entropy
+        self.propagation_gamma = float(propagation_gamma)
+        self.reward_batch_limit = int(reward_batch_limit)
+        self.default_group_size = int(group_size) if group_size else None
+        self.default_global_batch_size = (
+            int(global_batch_size) if global_batch_size else None
+        )
+        self.default_sample_per_rank_size = (
+            int(sample_per_rank_size) if sample_per_rank_size else None
+        )
+        # self.mock_mode = True
         
         # Use provided console logger or create a new one
         if console_logger is not None:
@@ -593,8 +614,10 @@ class GRPOTrainer:
         # Store in memory
         self.rollout_history.append(rollout_data)
 
+        rollout_output_dir = os.path.join(self.output_dir, "rollouts")
+        os.makedirs(rollout_output_dir, exist_ok=True)
         # Log to MLflow as artifact
-        rollout_file = os.path.join(self.output_dir, f"rollout_step_{step}.json")
+        rollout_file = os.path.join(rollout_output_dir, f"rollout_step_{step}.json")
         with open(rollout_file, "w", encoding="utf-8") as f:
             json.dump(rollout_data, f, indent=2, ensure_ascii=False)
 
@@ -642,7 +665,13 @@ class GRPOTrainer:
                 )
                 
                 # Calculate rewards
-                asyncio.run(compute_rewards_from_tree(updated_root, self.reward_function))
+                asyncio.run(compute_rewards_from_tree(
+                    updated_root,
+                    self.reward_function,
+                    propagate_rewards=True,
+                    gamma=self.propagation_gamma,
+                    reward_batch_limit=self.reward_batch_limit
+                ))
                 
                 # Collect leaf node rewards
                 leaf_nodes = updated_root.get_leaf_nodes()
@@ -801,6 +830,155 @@ class GRPOTrainer:
         
         return local_nodes[0] if local_nodes[0] is not None else []
 
+    def _assign_group_ids(self, nodes: List[DialogueNode]) -> None:
+        """Attach deterministic group ids to dialogue nodes."""
+        for gid, node in enumerate(nodes):
+            if node.metadata is None:
+                node.metadata = {}
+            node.metadata["group_id"] = gid
+
+    def _distribute_batch_across_ranks(
+        self,
+        full_batch_data: List[Dict[str, Any]],
+        *,
+        sample_per_rank_size: int,
+        global_batch_size: int,
+        leader_rank: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Scatter response-level batch data to each rank."""
+        dist_enabled = torch.distributed.is_available() and torch.distributed.is_initialized()
+        if not dist_enabled:
+            if len(full_batch_data) != global_batch_size:
+                raise ValueError(
+                    f"Expected {global_batch_size} samples but got {len(full_batch_data)}"
+                )
+            return full_batch_data
+
+        world_size = torch.distributed.get_world_size()
+        if self.rank == leader_rank:
+            if len(full_batch_data) != global_batch_size:
+                raise ValueError(
+                    f"Leader batch size {len(full_batch_data)} != configured {global_batch_size}"
+                )
+            chunks: List[List[Dict[str, Any]]] = []
+            start = 0
+            for _ in range(world_size):
+                end = start + sample_per_rank_size
+                chunks.append(full_batch_data[start:end])
+                start = end
+        else:
+            chunks = [None for _ in range(world_size)]
+
+        recv = [None]
+        torch.distributed.scatter_object_list(recv, chunks, src=leader_rank)
+        return recv[0] if recv[0] is not None else []
+
+    def _distribute_prompt_nodes_to_ranks(
+        self,
+        *,
+        processed_root_nodes: List[DialogueNode],
+        full_batch_data: List[Dict[str, Any]],
+        sample_per_rank_size: int,
+        leader_rank: int = 0,
+    ) -> List[DialogueNode]:
+        """Scatter DialogueNode parents that correspond to each rank's prompts."""
+        dist_enabled = torch.distributed.is_available() and torch.distributed.is_initialized()
+        if not dist_enabled:
+            return processed_root_nodes
+
+        world_size = torch.distributed.get_world_size()
+        if self.rank == leader_rank:
+            total_samples = len(full_batch_data)
+            expected_samples = sample_per_rank_size * world_size
+            if total_samples != expected_samples:
+                raise ValueError(
+                    "Mismatch between rollout samples and sample_per_rank_size when scattering nodes. "
+                    f"Got samples={total_samples}, expected={expected_samples} "
+                    f"(sample_per_rank_size={sample_per_rank_size}, world_size={world_size})."
+                )
+
+            group_id_to_node: Dict[int, DialogueNode] = {}
+            for idx, node in enumerate(processed_root_nodes):
+                if node.metadata is None:
+                    node.metadata = {}
+                gid = node.metadata.get("group_id", idx)
+                node.metadata["group_id"] = gid
+                group_id_to_node[gid] = node
+
+            node_chunks: List[List[DialogueNode]] = []
+            start = 0
+            for _ in range(world_size):
+                end = start + sample_per_rank_size
+                chunk_nodes: List[DialogueNode] = []
+                seen_group_ids = set()
+                for sample in full_batch_data[start:end]:
+                    gid = sample.get("group_id")
+                    if gid is None or gid in seen_group_ids:
+                        continue
+                    node = group_id_to_node.get(gid)
+                    if node is not None:
+                        chunk_nodes.append(node)
+                        seen_group_ids.add(gid)
+                node_chunks.append(chunk_nodes)
+                start = end
+        else:
+            node_chunks = [None for _ in range(world_size)]
+
+        recv_nodes = [None]
+        torch.distributed.scatter_object_list(recv_nodes, node_chunks, src=leader_rank)
+        return recv_nodes[0] if recv_nodes[0] is not None else []
+
+    def _compute_group_reward_statistics(
+        self, rewards: torch.Tensor, group_ids: torch.Tensor, eps: float = 1e-6
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Gather rewards/group_ids across ranks and compute per-sample group stats."""
+        if rewards.ndim != 1 or group_ids.ndim != 1:
+            raise ValueError("rewards and group_ids must be 1D tensors when computing stats.")
+        if rewards.shape[0] != group_ids.shape[0]:
+            raise ValueError("rewards and group_ids must have the same length.")
+
+        dist_enabled = torch.distributed.is_available() and torch.distributed.is_initialized()
+        local_rewards = rewards.detach().cpu().tolist()
+        local_group_ids = group_ids.detach().cpu().tolist()
+
+        if dist_enabled:
+            world_size = torch.distributed.get_world_size()
+            gathered_rewards: List[Optional[List[float]]] = [None for _ in range(world_size)]
+            gathered_group_ids: List[Optional[List[int]]] = [None for _ in range(world_size)]
+            torch.distributed.all_gather_object(gathered_rewards, local_rewards)
+            torch.distributed.all_gather_object(gathered_group_ids, local_group_ids)
+        else:
+            gathered_rewards = [local_rewards]
+            gathered_group_ids = [local_group_ids]
+
+        group_summaries: Dict[int, Dict[str, float]] = {}
+        for reward_list, gid_list in zip(gathered_rewards, gathered_group_ids):
+            if reward_list is None or gid_list is None:
+                continue
+            for gid, reward in zip(gid_list, reward_list):
+                stats = group_summaries.setdefault(int(gid), {"sum": 0.0, "sum_sq": 0.0, "count": 0.0})
+                stats["sum"] += float(reward)
+                stats["sum_sq"] += float(reward) * float(reward)
+                stats["count"] += 1.0
+
+        local_means = []
+        local_stds = []
+        for gid in local_group_ids:
+            stats = group_summaries.get(int(gid))
+            if not stats or stats["count"] == 0:
+                local_means.append(0.0)
+                local_stds.append(1.0)
+                continue
+            mean = stats["sum"] / stats["count"]
+            variance = max(stats["sum_sq"] / stats["count"] - mean * mean, 0.0)
+            std = np.sqrt(variance)
+            local_means.append(mean)
+            local_stds.append(max(std, eps))
+
+        means_tensor = torch.tensor(local_means, dtype=rewards.dtype, device=rewards.device)
+        stds_tensor = torch.tensor(local_stds, dtype=rewards.dtype, device=rewards.device)
+        return means_tensor, stds_tensor
+
     def train(
         self,
         train_root_nodes: List[DialogueNode],
@@ -816,6 +994,9 @@ class GRPOTrainer:
         early_stopping_patience: Optional[int] = None,
         early_stopping_threshold: float = 0.01,
         reward_convergence_window: int = 5,
+        group_size: Optional[int] = None,
+        global_batch_size: Optional[int] = None,
+        sample_per_rank_size: Optional[int] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Start training with logging
@@ -833,6 +1014,9 @@ class GRPOTrainer:
             early_stopping_patience: Steps with no improvement before stopping
             early_stopping_threshold: Minimum reward improvement threshold
             reward_convergence_window: Window size for reward moving average
+            group_size: Responses per prompt to include in a GRPO group
+            global_batch_size: Total responses per optimization step (prompts * group_size)
+            sample_per_rank_size: Responses processed by each rank
             **kwargs: Other parameters
 
         Returns:
@@ -842,8 +1026,60 @@ class GRPOTrainer:
         self.console_logger.info(f"Training samples: {len(train_root_nodes)}")
         self.console_logger.info(f"Epochs: {num_epochs}")
         self.console_logger.info(f"Dialogue turns: {num_turns}")
-        self.console_logger.info(f"Responses per turn: {responses_per_turn}")
-        self.console_logger.info(f"Batch size: {batch_size}")
+
+
+        resolved_group_size = int(
+            group_size or self.default_group_size or responses_per_turn
+        )
+        responses_per_turn = resolved_group_size
+
+        global_prompt_batch = int(batch_size)
+        if global_prompt_batch <= 0:
+            raise ValueError("batch_size must be positive and represents total prompts across all ranks.")
+        effective_world_size = max(1, self.world_size)
+        total_samples = global_prompt_batch * resolved_group_size
+        if total_samples % effective_world_size != 0:
+            raise ValueError(
+                "batch_size * group_size must be divisible by world_size when sample_per_rank_size is not provided. "
+                f"Got batch_size*group_size={total_samples}, world_size={effective_world_size}."
+            )
+
+        resolved_sample_per_rank_size = sample_per_rank_size if sample_per_rank_size is not None else total_samples // effective_world_size
+
+        if resolved_sample_per_rank_size <= 0:
+            raise ValueError("sample_per_rank_size must be positive.")
+        if resolved_group_size % resolved_sample_per_rank_size != 0:
+            raise ValueError(
+                "group_size must be divisible by sample_per_rank_size. "
+                f"Got group_size={resolved_group_size}, sample_per_rank_size={resolved_sample_per_rank_size}."
+            )
+
+        prompts_total = global_prompt_batch
+
+        provided_global = (
+            global_batch_size
+            if global_batch_size is not None
+            else self.default_global_batch_size
+        )
+        expected_global = resolved_sample_per_rank_size * effective_world_size
+        if provided_global is not None:
+            if int(provided_global) != expected_global:
+                raise ValueError(
+                    "global_batch_size must equal sample_per_rank_size * world_size. "
+                    f"Got global_batch_size={int(provided_global)}, "
+                    f"sample_per_rank_size={resolved_sample_per_rank_size}, "
+                    f"world_size={effective_world_size}."
+                )
+            resolved_global_batch_size = int(provided_global)
+        else:
+            resolved_global_batch_size = expected_global
+
+        self.console_logger.info(f"Responses(samples) per prompt (group_size): {resolved_group_size}")
+        self.console_logger.info(f"All prompts: {global_prompt_batch}")
+        self.console_logger.info(f"Samples per rank: {resolved_sample_per_rank_size}")
+        self.console_logger.info(f"Samples per step (global): {prompts_total}")
+        self.console_logger.info(f"Global responses per step: {resolved_global_batch_size}")
+        self.console_logger.info(f"Batch size (global prompts): {global_prompt_batch}")
         self.console_logger.info(f"KL coefficient: {kl_coef}")
         self.console_logger.info(f"Clipping coefficient: {clip_coef}")
         
@@ -870,8 +1106,12 @@ class GRPOTrainer:
                 {
                     "num_epochs": num_epochs,
                     "num_turns": num_turns,
-                    "responses_per_turn": responses_per_turn,
-                    "batch_size": batch_size,
+                    "responses_per_turn": resolved_group_size,
+                    "prompts_global": global_prompt_batch,
+                    "samples_per_rank": resolved_sample_per_rank_size,
+                    "samples_per_step": prompts_total,
+                    "group_size": resolved_group_size,
+                    "global_batch_size": resolved_global_batch_size,
                     "kl_coef": kl_coef,
                     "clip_coef": clip_coef,
                     "train_samples": len(train_root_nodes),
@@ -887,10 +1127,13 @@ class GRPOTrainer:
             train_metrics = self._train_epoch(
                 train_root_nodes=train_root_nodes,
                 num_turns=num_turns,
-                responses_per_turn=responses_per_turn,
-                batch_size=batch_size,
+                    responses_per_turn=resolved_group_size,
+                batch_size=global_prompt_batch,
                 kl_coef=kl_coef,
                 clip_coef=clip_coef,
+                    group_size=resolved_group_size,
+                    global_batch_size=resolved_global_batch_size,
+                    sample_per_rank_size=resolved_sample_per_rank_size,
                 **kwargs,
             )
 
@@ -900,7 +1143,7 @@ class GRPOTrainer:
                 eval_metrics = self._evaluate(
                     eval_root_nodes=eval_root_nodes,
                     num_turns=num_turns,
-                    responses_per_turn=responses_per_turn,
+                    responses_per_turn=resolved_group_size,
                     **kwargs,
                 )
 
@@ -1016,6 +1259,10 @@ class GRPOTrainer:
         batch_size: int,
         kl_coef: float,
         clip_coef: float,
+        *,
+        group_size: int,
+        global_batch_size: int,
+        sample_per_rank_size: int,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Train one epoch with logging"""
@@ -1029,85 +1276,73 @@ class GRPOTrainer:
         # Store train_root_nodes for sampling during training
         self._current_train_root_nodes = train_root_nodes
 
-        # Process training data in batches
-        random.shuffle(train_root_nodes)
-        num_batches = (len(train_root_nodes) + batch_size - 1) // batch_size
-        # clear train_root_nodes children
-        train_nodes = []
-        for root_node in train_root_nodes:
-            stack = [root_node]
-            while stack:
-                current = stack.pop()
-                # Filter out is_gen children
-                current.children = [child for child in current.children if not child.is_gen]
-                # Add remaining children to stack for processing
-                stack.extend(current.children)
-            train_nodes.extend(root_node.get_leaf_nodes())
-                # Log current_turn_nodes depth statistics (rank 0 only)
-        if self.rank == 0:
-            depths = [node.depth for node in train_nodes]
-            if depths:
-                avg_depth = float(np.mean(depths))
-                uniform = (min(depths) == max(depths))
-                if uniform:
-                    self.console_logger.info(
-                        f"Current turn nodes depth: all {depths[0]} (avg={avg_depth:.2f})"
-                    )
-                else:
-                    self.console_logger.info(
-                        f"Current turn nodes depth avg={avg_depth:.2f}, min={min(depths)}, max={max(depths)}"
-                    )
+        dist_enabled = torch.distributed.is_available() and torch.distributed.is_initialized()
+        world_size = torch.distributed.get_world_size() if dist_enabled else 1
+        leader_rank = 0
 
+        train_nodes: List[DialogueNode] = []
+        num_batches = 0
+        if self.rank == leader_rank:
+            # Process training data in batches only on the leader rank
+            random.shuffle(train_root_nodes)
+            for root_node in train_root_nodes:
+                stack = [root_node]
+                while stack:
+                    current = stack.pop()
+                    # Filter out is_gen children
+                    current.children = [child for child in current.children if not child.is_gen]
+                    # Add remaining children to stack for processing
+                    stack.extend(current.children)
+                train_nodes.extend(root_node.get_leaf_nodes())
+            num_batches = (len(train_nodes) + batch_size - 1) // batch_size
 
+            if self.rank == leader_rank:
+                depths = [node.depth for node in train_nodes]
+                if depths:
+                    avg_depth = float(np.mean(depths))
+                    uniform = (min(depths) == max(depths))
+                    if uniform:
+                        self.console_logger.info(
+                            f"Current turn nodes depth: all {depths[0]} (avg={avg_depth:.2f})"
+                        )
+                    else:
+                        self.console_logger.info(
+                            f"Current turn nodes depth avg={avg_depth:.2f}, min={min(depths)}, max={max(depths)}"
+                        )
+
+        if dist_enabled:
+            device = self.policy_model.device if torch.cuda.is_available() else torch.device("cpu")
+            num_batches_tensor = torch.tensor([num_batches], dtype=torch.long, device=device)
+            torch.distributed.broadcast(num_batches_tensor, src=leader_rank)
+            num_batches = int(num_batches_tensor.item())
+        else:
+            # Single-rank training already has num_batches computed above
+            pass
 
         if self.rank == 0:
             progress_bar = tqdm(range(num_batches), desc=f"Training Epoch {self.epoch + 1}")
         else:
             progress_bar = range(num_batches)
-
         for batch_idx in progress_bar:
-            start_idx = batch_idx * batch_size
-            end_idx = min(start_idx + batch_size, len(train_nodes))
-            batch_root_nodes = train_nodes[start_idx:end_idx]
+            if self.rank == leader_rank:
+                start_idx = batch_idx * batch_size
+                end_idx = min(start_idx + batch_size, len(train_nodes))
+                batch_root_nodes = train_nodes[start_idx:end_idx]
+            # torch.cuda.memory._record_memory_history(enabled="all", stacks="all", max_entries=100000)
 
-            # if rollout_use_vllm, gather all batch_root_nodes to rank 0, do rollout, then scatter results
+            global_batch_for_logging: Optional[List[Dict[str, Any]]] = None
+            local_updated_root_nodes: Optional[List[DialogueNode]] = None
+
+            # if rollout_use_vllm, gather all batch_root_nodes to rank 0, do rollout, then scatter response data
             if self.rollout_use_vllm:
-                leader_rank = 0
-
-                # Gather each rank's local batch_root_nodes to the leader
-                combined_root_nodes = batch_root_nodes
-                local_batch_sizes = [len(batch_root_nodes)]  # Track batch sizes for each rank
-                
-                if torch.distributed.is_available() and torch.distributed.is_initialized():
-                    world_size = max(1, self.world_size)
-                    gathered_lists = [None for _ in range(world_size)]
-                    torch.distributed.all_gather_object(gathered_lists, batch_root_nodes)
-                    
-                    # Gather batch sizes from all ranks
-                    batch_sizes_list = [None for _ in range(world_size)]
-                    torch.distributed.all_gather_object(batch_sizes_list, [len(batch_root_nodes)])
-                    
-                    if self.rank == leader_rank:
-                        combined_root_nodes = []
-                        local_batch_sizes = []
-                        for i, (lst, batch_size_val) in enumerate(zip(gathered_lists, batch_sizes_list)):
-                            if lst: 
-                                combined_root_nodes.extend(lst)
-
-                            local_batch_sizes.append(batch_size_val[0] if batch_size_val and len(batch_size_val) > 0 else 0)
-                    else:
-                        combined_root_nodes = []
-                        local_batch_sizes = []
-                else:
-                    combined_root_nodes = batch_root_nodes if self.rank == leader_rank else []
-                    local_batch_sizes = [len(batch_root_nodes)]
-
+                if self.rank == leader_rank:
+                    self._assign_group_ids(batch_root_nodes)
 
                 # Update model parameters to vllm on rank leader_rank
-                # !!Only leader rank updates model parameters to vllm  and do rollout
-                zero_stage = self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)
-                if zero_stage == 3: # zero 3
+                zero_stage = self.deepspeed_config.get("zero_optimization", {}).get("stage", 0)
+                if zero_stage == 3:  # zero 3
                     import deepspeed
+
                     gather_if_zero3 = deepspeed.zero.GatheredParameters
                     for name, param in self.policy_model.model.named_parameters():
                         name = self._fix_param_name_to_vllm(name)
@@ -1121,50 +1356,56 @@ class GRPOTrainer:
                     if self.rank == leader_rank:
                         self.rollout.policy_model.update_model_parameters(self.policy_model.model)
                         self.rollout.policy_model.reset_prefix_cache()
-                        self.console_logger.info("Updated model parameters to vllm")                
-                                  
+                        self.console_logger.info("Updated model parameters to vllm")
 
-                # rollout
                 if self.rank == leader_rank:
-                    # Execute rollout on all combined root nodes
-                    # log rollout start time, and rollout mode
                     rollout_start_time = time.time()
                     rollout_mode = "async" if self.use_async_rollout else "sync"
-                    updated_root_nodes = execute_rollout_batch(
+                    processed_root_nodes = execute_rollout_batch(
                         rollout=self.rollout,
-                        root_nodes=combined_root_nodes,
+                        root_nodes=batch_root_nodes,
                         num_turns=num_turns,
                         responses_per_turn=responses_per_turn,
                         reward_function=self.reward_function,
                         use_async=self.use_async_rollout,
                         enable_thinking=self.enable_thinking,
+                        propagation_gamma=self.propagation_gamma,
+                        reward_batch_limit=self.reward_batch_limit,
                         **kwargs,
                     )
-                    # log rollout end time
-
                     rollout_end_time = time.time()
-                    # log rollout numbers and time
-                    self.console_logger.info(f"Rollout {rollout_mode} time: {rollout_end_time - rollout_start_time:.2f} seconds")
-                    self.console_logger.info(f"Rollout {rollout_mode} node numbers: {len(combined_root_nodes)}, response_per_turn: {responses_per_turn}, num_turns: {num_turns}")
-
-                    # Store the processed root nodes for scattering
-                    processed_root_nodes = updated_root_nodes
+                    self.console_logger.info(
+                        f"Rollout {rollout_mode} time: {rollout_end_time - rollout_start_time:.2f} seconds"
+                    )
+                    self.console_logger.info(
+                        f"Rollout {rollout_mode} node numbers: {len(batch_root_nodes)}, "
+                        f"response_per_turn: {responses_per_turn}, num_turns: {num_turns}"
+                    )
+                    full_batch_data = parse_rollout_data(processed_root_nodes, batch_root_nodes)
+                    global_batch_for_logging = full_batch_data
                 else:
                     processed_root_nodes = []
-                
-                # wait for all ranks to finish rollout
-                torch.distributed.barrier()
-                
-                # Scatter processed root nodes from leader to all ranks
-                local_updated_root_nodes = self._scatter_dialogue_nodes(
-                    processed_root_nodes, src_rank=leader_rank, local_batch_sizes=local_batch_sizes
-                )
+                    full_batch_data = []
 
-                # Each rank parses its own rollout data
-                batch_data = parse_rollout_data(local_updated_root_nodes, batch_root_nodes)
-            
-            else: # local rollout
-                # Execute rollout to generate training data
+                if dist_enabled:
+                    torch.distributed.barrier()
+
+                batch_data = self._distribute_batch_across_ranks(
+                    full_batch_data,
+                    sample_per_rank_size=sample_per_rank_size,
+                    global_batch_size=global_batch_size,
+                    leader_rank=leader_rank,
+                )
+                if dist_enabled:
+                    local_updated_root_nodes = self._distribute_prompt_nodes_to_ranks(
+                        processed_root_nodes=processed_root_nodes,
+                        full_batch_data=full_batch_data,
+                        sample_per_rank_size=sample_per_rank_size,
+                        leader_rank=leader_rank,
+                    )
+                else:
+                    local_updated_root_nodes = processed_root_nodes
+            else:  # local rollout
                 batch_data = create_training_batch(
                     rollout=self.rollout,
                     root_nodes=batch_root_nodes,
@@ -1172,19 +1413,22 @@ class GRPOTrainer:
                     responses_per_turn=responses_per_turn,
                     reward_function=self.reward_function,
                     enable_thinking=self.enable_thinking,
+                    propagation_gamma=self.propagation_gamma,
+                    reward_batch_limit=self.reward_batch_limit,
                     **kwargs,
                 )
+                if self.rank == 0:
+                    global_batch_for_logging = batch_data
 
             # Check batch_data length
-            real_batch_size = len(batch_root_nodes)
-            assert len(batch_data) == real_batch_size * responses_per_turn, f"batch_data length: {len(batch_data)}, " \
-                               f"expected: {real_batch_size * responses_per_turn}, real_batch_size: {real_batch_size}, responses_per_turn: {responses_per_turn}"
+            real_batch_size = len(batch_data)
+
             if not batch_data:
                 continue
 
             # Log rollout history (only on rank 0)
             if self.log_rollout_history and self.sample_rollout_step is not None and self.global_step % self.sample_rollout_step == 0 and self.rank == 0:
-                if local_updated_root_nodes is not None:
+                if local_updated_root_nodes:
                     # Log rollout results from updated_root_nodes
                     # Each root_node contains children nodes (rollout branches) with rewards
                     for root_node in local_updated_root_nodes:
@@ -1195,13 +1439,67 @@ class GRPOTrainer:
 
             # Log reward details (only on rank 0)
             if self.rank == 0:
-                self._log_reward_details(batch_data, self.global_step)
+                reward_log_batch = global_batch_for_logging or batch_data
+                self._log_reward_details(reward_log_batch, self.global_step)
 
             # Calculate rewards
             rewards = [item["reward"] for item in batch_data]
             epoch_rewards.extend(rewards)            
             # Prepare training batch
             training_batch = self.data_collator(batch_data, enable_thinking=self.enable_thinking)
+            group_reward_means, group_reward_stds = self._compute_group_reward_statistics(
+                training_batch["rewards"], training_batch["group_ids"]
+            )
+            training_batch["group_reward_means"] = group_reward_means
+            training_batch["group_reward_stds"] = group_reward_stds
+            
+            # Mock mode: only check data, skip training
+            # Set mock_mode=True to enable data inspection only
+            mock_mode = getattr(self, 'mock_mode', False)
+            if mock_mode:
+                if self.rank == 0:
+                    self.console_logger.info("=" * 80)
+                    self.console_logger.info(f"[MOCK MODE] Step {self.global_step}: Data Inspection Only")
+                    self.console_logger.info("=" * 80)
+                    
+                    # Check batch_data
+                    self.console_logger.info(f"batch_data length: {len(batch_data)}")
+                    if batch_data:
+                        sample_item = batch_data[0]
+                        self.console_logger.info(f"batch_data[0] keys: {list(sample_item.keys())}")
+                        for key, value in sample_item.items():
+                            if isinstance(value, (list, tuple)):
+                                self.console_logger.info(f"  {key}: {type(value).__name__} of length {len(value)}")
+                                if value and isinstance(value[0], str):
+                                    self.console_logger.info(f"    First item (first 100 chars): {value[0][:100]}")
+                            elif isinstance(value, (int, float)):
+                                self.console_logger.info(f"  {key}: {value}")
+                            else:
+                                self.console_logger.info(f"  {key}: {type(value).__name__}")
+                    
+                    # Check training_batch
+                    self.console_logger.info(f"\ntraining_batch keys: {list(training_batch.keys())}")
+                    for key, value in training_batch.items():
+                        if isinstance(value, torch.Tensor):
+                            self.console_logger.info(f"  {key}: Tensor shape={value.shape}, dtype={value.dtype}, device={value.device}")
+                            if value.numel() > 0:
+                                if value.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                                    self.console_logger.info(f"    min={value.min().item():.4f}, max={value.max().item():.4f}, mean={value.mean().item():.4f}")
+                                elif value.dtype in (torch.int64, torch.int32, torch.int16, torch.int8):
+                                    self.console_logger.info(f"    min={value.min().item()}, max={value.max().item()}, unique_values={torch.unique(value).numel()}")
+                        elif isinstance(value, (list, tuple)):
+                            self.console_logger.info(f"  {key}: {type(value).__name__} of length {len(value)}")
+                        else:
+                            self.console_logger.info(f"  {key}: {type(value).__name__} = {value}")
+                    
+                    # Check rewards
+                    rewards = [item["reward"] for item in batch_data]
+                    self.console_logger.info(f"\nRewards: count={len(rewards)}, mean={np.mean(rewards):.4f}, std={np.std(rewards):.4f}")
+                    self.console_logger.info(f"  min={np.min(rewards):.4f}, max={np.max(rewards):.4f}")
+                    self.console_logger.info("=" * 80)
+                
+                # Skip training and continue to next batch
+                continue
             
             # Move to GPU
             for key in training_batch:
@@ -1210,76 +1508,27 @@ class GRPOTrainer:
                         self.policy_model.device
                     )
 
-            # # ###### batch token statistics ######
-            # # Statistics token count for this batch (prompt vs completion)
-            # # NOTE: Statistics are computed AFTER moving to GPU to avoid any potential issues
-            # # with device placement or triggering unexpected computations
-            # if "input_ids" in training_batch and isinstance(training_batch["input_ids"], torch.Tensor):
-            #     with torch.no_grad():  # Ensure no gradient computation is triggered
-            #         input_ids = training_batch["input_ids"]
-            #         attention_mask = training_batch.get("attention_mask")
-            #         labels = training_batch.get("labels")
-            #         batch_size = input_ids.shape[0]
-                    
-            #         # Get attention mask if available
-            #         if attention_mask is None or not isinstance(attention_mask, torch.Tensor):
-            #             attention_mask = (input_ids != 0).long()  # Assume pad_token_id=0
-                    
-            #         # Calculate prompt and completion lengths using labels
-            #         # labels == -100 means prompt tokens, labels != -100 means completion tokens
-            #         # Total length per sample (excluding padding)
-            #         total_lengths_tensor = attention_mask.sum(dim=1).float()
-                    
-            #         if labels is not None and isinstance(labels, torch.Tensor):
-            #             # Prompt tokens: labels == -100 and not padding
-            #             prompt_mask = (labels == -100) & (attention_mask == 1)
-            #             prompt_lengths_tensor = prompt_mask.sum(dim=1).float()
-                        
-            #             # Completion tokens: labels != -100 and not padding
-            #             completion_mask = (labels != -100) & (attention_mask == 1)
-            #             completion_lengths_tensor = completion_mask.sum(dim=1).float()
-            #         else:
-            #             # Fallback: if no labels, can't distinguish prompt/completion
-            #             prompt_lengths_tensor = torch.zeros(batch_size, dtype=torch.float, device=input_ids.device)
-            #             completion_lengths_tensor = total_lengths_tensor.clone()
-                    
-            #         # Calculate statistics
-            #         total_prompt_tokens = prompt_lengths_tensor.sum().item()
-            #         total_completion_tokens = completion_lengths_tensor.sum().item()
-            #         total_all_tokens = total_lengths_tensor.sum().item()
-                    
-            #         avg_prompt_len = prompt_lengths_tensor.mean().item()
-            #         avg_completion_len = completion_lengths_tensor.mean().item()
-            #         avg_total_len = total_lengths_tensor.mean().item()
-                    
-            #         max_prompt_len = prompt_lengths_tensor.max().item()
-            #         max_completion_len = completion_lengths_tensor.max().item()
-            #         max_total_len = total_lengths_tensor.max().item()
-                    
-            #         min_prompt_len = prompt_lengths_tensor.min().item()
-            #         min_completion_len = completion_lengths_tensor.min().item()
-            #         min_total_len = total_lengths_tensor.min().item()
-                    
-            #         # Log detailed token statistics
-            #         self.console_logger.info(
-            #             f"[Batch Token Stats] Step: {self.global_step}, Batch Size: {batch_size}\n"
-            #             f"  Total: {total_all_tokens} tokens (avg: {avg_total_len:.1f}, max: {max_total_len}, min: {min_total_len})\n"
-            #             f"  Prompt: {total_prompt_tokens} tokens (avg: {avg_prompt_len:.1f}, max: {max_prompt_len}, min: {min_prompt_len})\n"
-            #             f"  Completion: {total_completion_tokens} tokens (avg: {avg_completion_len:.1f}, max: {max_completion_len}, min: {min_completion_len})"
-            #         )
-
-
             # Compute old logprobs for each response
             old_logprobs = None
             completion_masks = None
+            old_entropies = None
             with torch.no_grad():
                 # due to purning in rollout, old_logprobs is obtained after rollout 
-                old_logprobs, completion_masks = self.policy_model.get_logprobs(
-                    input_ids=training_batch["input_ids"],
-                    attention_mask=training_batch["attention_mask"],
-                    labels=training_batch["labels"],
-                    return_completion_masks=True,
-                )
+                if self.compute_entropy:
+                    old_logprobs, completion_masks, old_entropies = self.policy_model.get_logprobs(
+                        input_ids=training_batch["input_ids"],
+                        attention_mask=training_batch["attention_mask"],
+                        labels=training_batch["labels"],
+                        return_completion_masks=True,
+                        compute_entropy=True,
+                    )
+                else:
+                    old_logprobs, completion_masks = self.policy_model.get_logprobs(
+                        input_ids=training_batch["input_ids"],
+                        attention_mask=training_batch["attention_mask"],
+                        labels=training_batch["labels"],
+                        return_completion_masks=True,
+                    )
                 
 
             # Calculate reference logprobs (if reference model provided)
@@ -1301,11 +1550,20 @@ class GRPOTrainer:
                 # current_logprobs should not be detached
                 self.deepspeed_engine.zero_grad()
 
-                current_logprobs = self.policy_model.get_logprobs(
-                    input_ids=training_batch["input_ids"],
-                    attention_mask=training_batch["attention_mask"],
-                    labels=training_batch["labels"],
-                )
+                if self.compute_entropy:
+                    current_logprobs, current_entropies = self.policy_model.get_logprobs(
+                        input_ids=training_batch["input_ids"],
+                        attention_mask=training_batch["attention_mask"],
+                        labels=training_batch["labels"],
+                        compute_entropy=True,
+                    )
+                else:
+                    current_logprobs = self.policy_model.get_logprobs(
+                        input_ids=training_batch["input_ids"],
+                        attention_mask=training_batch["attention_mask"],
+                        labels=training_batch["labels"],
+                    )
+                    current_entropies = None
 
                 # Calculate GRPO loss (step 11: Update policy model by maximizing GRPO objective)
                 loss_outputs = self.grpo_loss(
@@ -1313,6 +1571,8 @@ class GRPOTrainer:
                     old_logprobs=old_logprobs,
                     rewards=training_batch["rewards"],
                     group_ids=training_batch["group_ids"],
+                    group_reward_means=training_batch["group_reward_means"],
+                    group_reward_stds=training_batch["group_reward_stds"],
                     ref_logprobs=ref_logprobs,
                     completion_masks=completion_masks,
                     kl_coef=kl_coef,
@@ -1336,21 +1596,48 @@ class GRPOTrainer:
             epoch_policy_losses.append(loss_outputs["policy_loss"].item())
             epoch_kl_losses.append(loss_outputs["kl_loss"].item())
 
+            # Calculate average entropy if computed
+            avg_entropy = None
+            if self.compute_entropy and current_entropies is not None:
+                # current_entropies is now a list of tensors (one per sample, no padding)
+                # Calculate mean entropy per response, then average across all responses
+                if isinstance(current_entropies, list) and len(current_entropies) > 0:
+                    # Each element is a tensor with entropy values for one sample
+                    response_entropies = [ent.mean().item() for ent in current_entropies if ent.numel() > 0]
+                    if response_entropies:
+                        avg_entropy = float(sum(response_entropies) / len(response_entropies))
+                else:
+                    # Fallback for old format (tensor with padding)
+                    if completion_masks is not None:
+                        # Use completion_masks to mask out padding
+                        masked_entropies = current_entropies * completion_masks.to(current_entropies.dtype)
+                        # Sum entropy for each response and divide by number of valid tokens
+                        valid_token_counts = completion_masks.sum(dim=1, keepdim=True)
+                        valid_token_counts = torch.clamp(valid_token_counts, min=1)  # Avoid division by zero
+                        response_entropies = masked_entropies.sum(dim=1) / valid_token_counts.squeeze(1)
+                        avg_entropy = float(response_entropies.mean().item())
+                    else:
+                        # Fallback: just take mean of all non-zero values
+                        non_zero_mask = current_entropies > 0
+                        if non_zero_mask.any():
+                            avg_entropy = float(current_entropies[non_zero_mask].mean().item())
+
             self.global_step += 1
 
             # Update progress bar (only on rank 0)
             if self.rank == 0 and hasattr(progress_bar, 'set_postfix'):
-                progress_bar.set_postfix(
-                    {
-                        "loss": f"{loss.item():.4f}",
-                        "reward": f"{np.mean(rewards):.3f}",
-                        "kl": f"{loss_outputs['kl_loss'].item():.4f}",
-                    }
-                )
+                progress_dict = {
+                    "loss": f"{loss.item():.4f}",
+                    "reward": f"{np.mean(rewards):.3f}",
+                    "kl": f"{loss_outputs['kl_loss'].item():.4f}",
+                }
+                if avg_entropy is not None:
+                    progress_dict["entropy"] = f"{avg_entropy:.3f}"
+                progress_bar.set_postfix(progress_dict)
 
             # Log training step (only on rank 0)
             if self.global_step % self.logging_steps == 0 and self.rank == 0:
-                self._log_training_step(loss_outputs, rewards)
+                self._log_training_step(loss_outputs, rewards, avg_entropy=avg_entropy)
             
 
             # Save checkpoint every save_steps
@@ -1430,7 +1717,17 @@ class GRPOTrainer:
             avg_policy_loss = avg_policy_loss_local
             avg_kl_loss = avg_kl_loss_local
             num_samples = int(num_samples_local)
+        # # 3) 导出快照（pickle 文件）
+        # # 3) 拿到内存快照（Python对象，不落盘）
+        # snap = torch.cuda.memory._snapshot()
 
+        # # 4) 渲染“时间线”HTML（含交互，数据内嵌，单文件可分享）
+        # html = mv.trace_plot(snap, plot_segments=False)   # 或 True 显示按 segment 的视图
+        # zero_stage = self.deepspeed_config.get('zero_optimization', {}).get('stage', 0)
+        # with open(f"zero:{zero_stage}_step:{self.global_step}_mem_timeline.html", "w", encoding="utf-8") as f:
+        #     f.write(html)
+
+        # print(f"saved: zero:{zero_stage}_step:{self.global_step}_mem_timeline.html")
         return {
             "avg_loss": avg_loss,
             "avg_reward": avg_reward,
@@ -1465,7 +1762,13 @@ class GRPOTrainer:
                 )
 
                 # Calculate rewards
-                asyncio.run(compute_rewards_from_tree(updated_root, self.reward_function))
+                asyncio.run(compute_rewards_from_tree(
+                    updated_root,
+                    self.reward_function,
+                    propagate_rewards=True,
+                    gamma=self.propagation_gamma,
+                    reward_batch_limit=self.reward_batch_limit
+                ))
 
                 # Collect leaf node rewards
                 leaf_nodes = updated_root.get_leaf_nodes()
@@ -1496,7 +1799,7 @@ class GRPOTrainer:
         return eval_metrics
 
     def _log_training_step(
-        self, loss_outputs: Dict[str, torch.Tensor], rewards: List[float]
+        self, loss_outputs: Dict[str, torch.Tensor], rewards: List[float], avg_entropy: Optional[float] = None
     ) -> None:
         """Log training step metrics"""
 
@@ -1514,15 +1817,22 @@ class GRPOTrainer:
             else int(loss_outputs["num_groups"].item()),
             "lr": float(self._get_current_lr()),
         }
+        
+        # Add entropy if computed - this will be logged to MLflow and shown as a curve in UI
+        if avg_entropy is not None:
+            log_data["policy_avg_entropy"] = avg_entropy
 
         if self.logger.enabled:
             self.logger.log_metrics(log_data, step=self.global_step)
 
-        self.console_logger.info(
+        log_msg = (
             f"Step {self.global_step}: Loss={log_data['loss']:.4f}, "
             f"Reward={log_data['avg_reward']:.3f}, KL={log_data['kl_loss']:.4f}, "
             f"LR={log_data['lr']:.6e}"
         )
+        if avg_entropy is not None:
+            log_msg += f", Entropy={avg_entropy:.4f}"
+        self.console_logger.info(log_msg)
 
     def _log_conversation_samples(
         self, conversations: List[List[Dict[str, str]]]

@@ -14,6 +14,35 @@ from trl.trainer.utils import selective_log_softmax
 from .base import TrainableModel
 
 
+import torch
+import torch.nn.functional as F
+
+def entropy_from_logits(
+    logits: torch.Tensor, chunk_size: int = 128, normalized: bool = False
+) -> torch.Tensor:
+    """
+    若 normalized=True（默认），返回归一化熵 H/log(K)，范围约在 [0, 1]。
+    若 normalized=False，返回原始熵（nats）。
+    """
+    original_shape = logits.shape[:-1]  # all dims except num_classes
+    num_classes = logits.shape[-1]
+
+    flat_logits = logits.reshape(-1, num_classes)
+    entropies = []
+    for chunk in flat_logits.split(chunk_size, dim=0):
+        logps = F.log_softmax(chunk, dim=-1)
+        chunk_entropy = -(torch.exp(logps) * logps).sum(-1)   # nats
+        entropies.append(chunk_entropy)
+    entropies = torch.cat(entropies, dim=0)
+
+    if normalized:
+        denom = torch.log(torch.tensor(num_classes, dtype=entropies.dtype, device=entropies.device))
+        entropies = entropies / denom
+        # 可选：把极小数值误差修正到 [0,1] 区间
+        entropies = entropies.clamp_(0, 1)
+
+    return entropies.reshape(original_shape)
+
 class OnlineModel(TrainableModel):
     """Online model class - supports training and DeepSpeed integration"""
 
@@ -188,18 +217,25 @@ class OnlineModel(TrainableModel):
         attention_mask: Optional[torch.Tensor],
         labels: Optional[torch.Tensor],
         return_completion_masks: bool = False,
+        compute_entropy: bool = False,
         max_forward_batch_size: Optional[int] = None,
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]]:
         """Get label token logprobs for training with memory-efficient batch processing
         Args:
             input_ids: Input token ids
             attention_mask: Attention mask
             labels: Labels (target sequence for loss calculation)
             return_completion_masks: Whether to return completion masks
+            compute_entropy: Whether to compute entropy from logits
             max_forward_batch_size: Maximum batch size for forward pass to control memory usage
 
         Returns:
-            logprobs tensor, or (logprobs, completion_masks) if return_completion_masks=True
+            - logprobs tensor (if return_completion_masks=False and compute_entropy=False)
+            - (logprobs, completion_masks) (if return_completion_masks=True and compute_entropy=False)
+            - (logprobs, entropy_list) (if return_completion_masks=False and compute_entropy=True)
+                entropy_list is a list of tensors, one per sample, with no padding
+            - (logprobs, completion_masks, entropy_list) (if return_completion_masks=True and compute_entropy=True)
+                entropy_list is a list of tensors, one per sample, with no padding
         """
         batch_size = input_ids.size(0)
         
@@ -220,12 +256,13 @@ class OnlineModel(TrainableModel):
         # If batch is small enough, process normally
         if batch_size <= max_forward_batch_size:
             return self._get_logprobs_single_batch(
-                input_ids, attention_mask, labels, return_completion_masks
+                input_ids, attention_mask, labels, return_completion_masks, compute_entropy
             )
         
         # Process in chunks for large batches
         all_token_logprobs = []
         all_completion_masks = [] if return_completion_masks else None
+        all_entropies = [] if compute_entropy else None
         
         for start_idx in range(0, batch_size, max_forward_batch_size):
             end_idx = min(start_idx + max_forward_batch_size, batch_size)
@@ -236,24 +273,41 @@ class OnlineModel(TrainableModel):
             chunk_labels = labels[start_idx:end_idx] if labels is not None else None
             
             # Process chunk
-            if return_completion_masks:
-                chunk_logprobs, chunk_masks = self._get_logprobs_single_batch(
-                    chunk_input_ids, chunk_attention_mask, chunk_labels, return_completion_masks=True
-                )
+            result = self._get_logprobs_single_batch(
+                chunk_input_ids, chunk_attention_mask, chunk_labels, return_completion_masks, compute_entropy
+            )
+            
+            if return_completion_masks and compute_entropy:
+                chunk_logprobs, chunk_masks, chunk_entropy = result
                 all_completion_masks.append(chunk_masks)
+                # chunk_entropy is a list, extend it
+                all_entropies.extend(chunk_entropy)
+            elif return_completion_masks:
+                chunk_logprobs, chunk_masks = result
+                all_completion_masks.append(chunk_masks)
+            elif compute_entropy:
+                chunk_logprobs, chunk_entropy = result
+                # chunk_entropy is a list, extend it
+                all_entropies.extend(chunk_entropy)
             else:
-                chunk_logprobs = self._get_logprobs_single_batch(
-                    chunk_input_ids, chunk_attention_mask, chunk_labels, return_completion_masks=False
-                )
+                chunk_logprobs = result
             
             all_token_logprobs.append(chunk_logprobs)
         
         # Concatenate results
         token_logprobs = torch.cat(all_token_logprobs, dim=0)
         
-        if return_completion_masks:
+        # Return based on flags
+        if return_completion_masks and compute_entropy:
+            completion_masks = torch.cat(all_completion_masks, dim=0)
+            # entropies is already a list (no padding)
+            return token_logprobs, completion_masks, all_entropies
+        elif return_completion_masks:
             completion_masks = torch.cat(all_completion_masks, dim=0)
             return token_logprobs, completion_masks
+        elif compute_entropy:
+            # entropies is already a list (no padding)
+            return token_logprobs, all_entropies
         else:
             return token_logprobs
 
@@ -263,7 +317,8 @@ class OnlineModel(TrainableModel):
         attention_mask: Optional[torch.Tensor],
         labels: Optional[torch.Tensor],
         return_completion_masks: bool = False,
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        compute_entropy: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]]:
         """Process a single batch for logprobs calculation (internal method)"""
         # Forward pass to get logits
         outputs = self.forward(
@@ -297,6 +352,20 @@ class OnlineModel(TrainableModel):
 
         token_logprobs = token_logprobs_response_padding
         
+        # Compute entropy if requested
+        entropies = None
+        if compute_entropy:
+            with torch.no_grad():
+                # Compute entropy from shift_logits (before masking)
+                entropies = entropy_from_logits(shift_logits)
+                # Apply valid mask and extract response segments
+                entropies = entropies * valid.to(entropies.dtype)
+                # Extract response segments (same as logprobs)
+                # 只返回归一化的回复的 entropy，不进行 padding
+                entropies = [
+                    entropies[i, valid[i]] for i in range(entropies.size(0))
+                ]  # list of [L_i] tensors, no padding
+        
         if return_completion_masks:
             # 创建对应的 completion_masks
             completion_masks_list = []
@@ -307,8 +376,14 @@ class OnlineModel(TrainableModel):
             completion_masks = pad_sequence(
                 completion_masks_list, batch_first=True, padding_value=False
             )
-            return token_logprobs, completion_masks
-
+            
+            if compute_entropy:
+                return token_logprobs, completion_masks, entropies
+            else:
+                return token_logprobs, completion_masks
+        
+        if compute_entropy:
+            return token_logprobs, entropies
 
         return token_logprobs
 

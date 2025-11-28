@@ -82,6 +82,18 @@ def parse_args() -> argparse.Namespace:
         help="Number of training epochs"
     )
     parser.add_argument(
+        "--propagation_gamma",
+        type=float,
+        default=0.5,
+        help="Weight for current node reward when propagating; child-mean weight is (1 - gamma)"
+    )
+    parser.add_argument(
+        "--reward_batch_limit",
+        type=int,
+        default=80,
+        help="Max parallel batch size for computing rewards for nodes"
+    )
+    parser.add_argument(
         "--batch_size", 
         type=int, 
         default=4, 
@@ -222,6 +234,27 @@ def parse_args() -> argparse.Namespace:
         type=int, 
         default=2, 
         help="Number of responses per turn"
+    )
+    parser.add_argument(
+        "--group_size",
+        type=int,
+        default=None,
+        help="Number of responses/trajectories per prompt used for GRPO grouping "
+             "(defaults to responses_per_turn when not set)",
+    )
+    parser.add_argument(
+        "--global_batch_size",
+        type=int,
+        default=None,
+        help="Total number of responses per optimization step across all ranks. "
+             "If not set, defaults to group_size * batch_size * world_size.",
+    )
+    parser.add_argument(
+        "--sample_per_rank_size",
+        type=int,
+        default=None,
+        help="Number of responses assigned to each rank. "
+             "If not set, defaults to global_batch_size / world_size.",
     )
     parser.add_argument(
         "--beam_width", 
@@ -474,6 +507,13 @@ def parse_args() -> argparse.Namespace:
         type=str, 
         default=None, 
         help="TensorBoard log directory (if using TensorBoard)"
+    )
+    parser.add_argument(
+        "--no-compute-entropy",
+        dest="compute_entropy",
+        action="store_false",
+        default=True,
+        help="Disable entropy computation and logging (default: enabled)"
     )
 
     # Reward function
@@ -1155,7 +1195,7 @@ def setup_fsdp_configuration(args: argparse.Namespace) -> dict:
     return fsdp_config
 
 
-def prepare_training_data(args: argparse.Namespace, world_size: int, rank: int) -> Tuple[List[DialogueNode], List[DialogueNode]]:
+def prepare_training_data(args: argparse.Namespace, world_size: int, rank: int, distributed: bool = False) -> Tuple[List[DialogueNode], List[DialogueNode]]:
     """Prepare training and evaluation data for distributed training."""
     # Create training data
     train_root_nodes = create_training_data(args)
@@ -1174,10 +1214,11 @@ def prepare_training_data(args: argparse.Namespace, world_size: int, rank: int) 
         # If evaluation is not needed, all processes use all data as training data
         eval_root_nodes = []
 
+    if distributed:
     # Distribute data across multiple GPUs
-    train_root_nodes = split_data_for_distributed(train_root_nodes, world_size, rank)
-    if args.do_evaluation:
-        eval_root_nodes = split_data_for_distributed(eval_root_nodes, world_size, rank)
+        train_root_nodes = split_data_for_distributed(train_root_nodes, world_size, rank)
+        if args.do_evaluation:
+            eval_root_nodes = split_data_for_distributed(eval_root_nodes, world_size, rank)
 
     return train_root_nodes, eval_root_nodes
 
@@ -1222,6 +1263,8 @@ def create_trainer(args: argparse.Namespace, policy_model, rollout, reward_udf, 
             warmup_steps=args.warmup_steps,
             weight_decay=args.weight_decay,
             lr_scheduler_type=args.lr_scheduler_type,
+            propagation_gamma=args.propagation_gamma,
+            reward_batch_limit=args.reward_batch_limit,
         )
         
     else:  # deepspeed
@@ -1256,7 +1299,13 @@ def create_trainer(args: argparse.Namespace, policy_model, rollout, reward_udf, 
             enable_thinking=args.enable_thinking,
             use_async_remote_vllm_rollout=args.use_async_remote_vllm_rollout,
             sample_rollout_step=args.sample_rollout_step,
+            compute_entropy=getattr(args, 'compute_entropy', True),  # Default to True if not specified
             vllm_client=vllm_client,
+            propagation_gamma=args.propagation_gamma,
+            reward_batch_limit=args.reward_batch_limit,
+            group_size=args.group_size,
+            global_batch_size=args.global_batch_size,
+            sample_per_rank_size=args.sample_per_rank_size,
         )
     
     return trainer
@@ -1273,6 +1322,21 @@ def main():
     world_size = int(os.environ.get("WORLD_SIZE", 1))
     rank = args.local_rank
     torch.cuda.set_device(args.local_rank)
+    
+    # Derive implicit batch parameters when not provided
+    effective_group_size = args.group_size or args.responses_per_turn
+    if args.global_batch_size is None:
+        if args.sample_per_rank_size is not None:
+            args.global_batch_size = args.sample_per_rank_size * world_size
+        else:
+            args.global_batch_size = effective_group_size * args.batch_size * world_size
+    if args.sample_per_rank_size is None:
+        if args.global_batch_size % max(1, world_size) != 0:
+            raise ValueError(
+                f"global_batch_size ({args.global_batch_size}) must be divisible by world_size ({world_size}) "
+                "when sample_per_rank_size is not provided."
+            )
+        args.sample_per_rank_size = args.global_batch_size // max(1, world_size)
     
     # Initialize unified console logger
     console_logger = ConsoleLogger("GRPO", rank=rank)
@@ -1375,6 +1439,9 @@ def main():
                 early_stopping_patience=args.early_stopping_patience,
                 early_stopping_threshold=args.early_stopping_threshold,
                 reward_convergence_window=args.reward_convergence_window,
+                group_size=args.group_size,
+                global_batch_size=args.global_batch_size,
+                sample_per_rank_size=args.sample_per_rank_size,
             )
         except Exception as e:
             console_logger.error(f"Training failed: {e}")

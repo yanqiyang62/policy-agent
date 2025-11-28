@@ -54,6 +54,7 @@ class GrpoLoss(BaseLoss):
 
         return advantages
 
+
     def forward(
         self,
         logprobs: torch.Tensor,
@@ -64,6 +65,8 @@ class GrpoLoss(BaseLoss):
         completion_masks: Optional[torch.Tensor] = None,
         ref_logprobs: Optional[torch.Tensor] = None,
         kl_values: Optional[torch.Tensor] = None,
+        group_reward_means: Optional[torch.Tensor] = None,
+        group_reward_stds: Optional[torch.Tensor] = None,
         kl_coef: float = 0.0,
         clip_coef: float = 0.2,
         eps: float = 1e-8,
@@ -116,15 +119,29 @@ class GrpoLoss(BaseLoss):
         N, T = logprobs.shape
 
         # Per-group standardized advantages (detach to avoid gradients via rewards)
-        advantages = self._group_standardized_advantage(
-            rewards.detach(), group_ids, eps=eps
-        )  # [N]
+        if group_reward_means is not None and group_reward_stds is not None:
+            if group_reward_means.shape != rewards.shape or group_reward_stds.shape != rewards.shape:
+                raise ValueError("group_reward_means/stds must match rewards shape when provided.")
+            stds = torch.clamp(group_reward_stds.detach(), min=eps)
+            advantages = (rewards.detach() - group_reward_means.detach()) / stds
+        else:
+            advantages = self._group_standardized_advantage(
+                rewards.detach(), group_ids, eps=eps
+            )  # [N]
         
         # PPO-style clipped surrogate at token level
         ratios = torch.exp(logprobs - old_logprobs)  # [N, T]
         adv_expanded = advantages.view(N, 1)
         unclipped = ratios * adv_expanded
-        clipped = torch.clamp(ratios, 1.0 - clip_coef, 1.0 + clip_coef) * adv_expanded
+
+
+        # 不对称 clip（Clip-Higher）    
+        clip_low = 0.20
+        # clip_high = 0.28
+        clip_high = 0.20
+        # clipped = torch.clamp(ratios, 1.0 - clip_coef, 1.0 + clip_coef) * adv_expanded
+        clipped = torch.clamp(ratios, 1.0 - clip_low, 1.0 + clip_high) * adv_expanded
+        # clipped = torch.clamp(ratios, 1.0 - clip_coef, 1.0 + clip_coef) * adv_expanded
         surr_token = torch.minimum(unclipped, clipped)
 
         # Simple mean over response tokens -> sequence-level surrogate

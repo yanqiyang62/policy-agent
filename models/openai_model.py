@@ -104,15 +104,12 @@ class OpenAIModel(ReadOnlyModel):
         if self.channel == "doubao":
             enable_thinking = kwargs.get("enable_thinking", False)
             kwargs.pop("enable_thinking", None)
-            if self.doubao_version == "1.6":
-                if enable_thinking:
-                    kwargs["reasoning_effort"] = "high"
-                else:
-                    kwargs["reasoning_effort"] = "minimal"
+            if enable_thinking:
+                kwargs["reasoning_effort"] = "high"
+            else:
+                kwargs["reasoning_effort"] = "minimal"
 
-            elif self.doubao_version == "1.6-thinking":
-                # TODO: Implement swithc thinking mode for Doubao seed 1.6-thinking
-                pass# print("Doubao seed 1.6-thinking can't shut down thinking mode")
+
 
         # sampling mode, generate num_responses responses
         num_responses = kwargs.get("num_responses", 1)
@@ -123,6 +120,21 @@ class OpenAIModel(ReadOnlyModel):
         logprobs = kwargs.get("return_logprobs", False)
         kwargs["logprobs"] = logprobs
         kwargs.pop("return_logprobs", None)
+
+        # Check if doubao and n exceeds threshold (4)
+        doubao_max_n = 4
+        n_value = kwargs.get("n", 1)
+        if self.channel == "doubao" and n_value > doubao_max_n:
+            # Split into multiple concurrent requests
+            return self._generate_with_split_requests(
+                conversation_history,
+                max_length,
+                temperature,
+                top_p,
+                n_value,
+                doubao_max_n,
+                **kwargs,
+            )
 
         if self.async_mode:
             # Async mode needs to run in event loop
@@ -160,6 +172,292 @@ class OpenAIModel(ReadOnlyModel):
             return self._sync_generate_response(
                 conversation_history, max_length, temperature, top_p, **kwargs
             )
+
+    def _generate_with_split_requests(
+        self,
+        conversation_history: List[Dict[str, str]],
+        max_length: int,
+        temperature: float,
+        top_p: float,
+        total_n: int,
+        max_n_per_request: int,
+        **kwargs: Any,
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
+        """Split large n requests into multiple concurrent requests for doubao
+        
+        Args:
+            conversation_history: Conversation history
+            max_length: Maximum length
+            temperature: Temperature
+            top_p: Top-p parameter
+            total_n: Total number of responses needed
+            max_n_per_request: Maximum n per request (4 for doubao)
+            **kwargs: Other parameters
+            
+        Returns:
+            Combined list of all responses
+        """
+        # Calculate number of requests needed
+        num_full_requests = total_n // max_n_per_request
+        remainder = total_n % max_n_per_request
+        
+        # Create list of n values for each request
+        request_n_values = [max_n_per_request] * num_full_requests
+        if remainder > 0:
+            request_n_values.append(remainder)
+        
+        # Prepare kwargs for each request (remove n, will be set per request)
+        base_kwargs = kwargs.copy()
+        base_kwargs.pop("n", None)
+        
+        if self.async_mode:
+            # Use async mode - run concurrent async requests
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    # If already in event loop, create tasks
+                    tasks = []
+                    for n_val in request_n_values:
+                        request_kwargs = base_kwargs.copy()
+                        request_kwargs["n"] = n_val
+                        tasks.append(
+                            self._async_generate_response(
+                                conversation_history,
+                                max_length,
+                                temperature,
+                                top_p,
+                                **request_kwargs,
+                            )
+                        )
+                    # Note: cannot directly await here, needs external processing
+                    # Return placeholder, actual results need to be handled externally
+                    return [("Async split generation started", None)]
+                else:
+                    # Run all requests concurrently
+                    async def run_all_requests():
+                        tasks = []
+                        for n_val in request_n_values:
+                            request_kwargs = base_kwargs.copy()
+                            request_kwargs["n"] = n_val
+                            tasks.append(
+                                self._async_generate_response(
+                                    conversation_history,
+                                    max_length,
+                                    temperature,
+                                    top_p,
+                                    **request_kwargs,
+                                )
+                            )
+                        results = await asyncio.gather(*tasks)
+                        # Flatten all results
+                        all_responses = []
+                        for result in results:
+                            all_responses.extend(result)
+                        return all_responses
+                    
+                    return loop.run_until_complete(run_all_requests())
+            except RuntimeError:
+                # No event loop, use sync mode with asyncio.run
+                async def run_all_requests():
+                    if not self.async_client:
+                        # Fallback to sync if async client not available
+                        return self._run_split_requests_sync(
+                            conversation_history,
+                            max_length,
+                            temperature,
+                            top_p,
+                            request_n_values,
+                            base_kwargs,
+                        )
+                    tasks = []
+                    for n_val in request_n_values:
+                        request_kwargs = base_kwargs.copy()
+                        request_kwargs["n"] = n_val
+                        tasks.append(
+                            self._async_generate_response(
+                                conversation_history,
+                                max_length,
+                                temperature,
+                                top_p,
+                                **request_kwargs,
+                            )
+                        )
+                    results = await asyncio.gather(*tasks)
+                    # Flatten all results
+                    all_responses = []
+                    for result in results:
+                        all_responses.extend(result)
+                    return all_responses
+                
+                return asyncio.run(run_all_requests())
+        else:
+            # Sync mode - use asyncio.run to execute async requests concurrently
+            return self._run_split_requests_sync(
+                conversation_history,
+                max_length,
+                temperature,
+                top_p,
+                request_n_values,
+                base_kwargs,
+            )
+    
+    def _run_split_requests_sync(
+        self,
+        conversation_history: List[Dict[str, str]],
+        max_length: int,
+        temperature: float,
+        top_p: float,
+        request_n_values: List[int],
+        base_kwargs: Dict[str, Any],
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
+        """Run split requests in sync mode using asyncio.run"""
+        async def run_all_requests():
+            # Try to use async client if available, otherwise create temporary one
+            async_client = self.async_client
+            if not async_client:
+                # Create temporary async client for concurrent requests
+                client_kwargs = {"timeout": self.timeout}
+                if hasattr(self.client, "api_key") and self.client.api_key:
+                    client_kwargs["api_key"] = self.client.api_key
+                if hasattr(self.client, "base_url") and self.client.base_url:
+                    client_kwargs["base_url"] = self.client.base_url
+                try:
+                    async_client = AsyncOpenAI(**client_kwargs)
+                except Exception:
+                    # Fallback: run sync requests sequentially
+                    all_responses = []
+                    for n_val in request_n_values:
+                        request_kwargs = base_kwargs.copy()
+                        request_kwargs["n"] = n_val
+                        result = self._sync_generate_response(
+                            conversation_history,
+                            max_length,
+                            temperature,
+                            top_p,
+                            **request_kwargs,
+                        )
+                        all_responses.extend(result)
+                    return all_responses
+            
+            # Use async client for concurrent requests
+            tasks = []
+            for n_val in request_n_values:
+                request_kwargs = base_kwargs.copy()
+                request_kwargs["n"] = n_val
+                # Create a temporary async model instance for this request
+                tasks.append(
+                    self._async_generate_response_with_client(
+                        async_client,
+                        conversation_history,
+                        max_length,
+                        temperature,
+                        top_p,
+                        **request_kwargs,
+                    )
+                )
+            results = await asyncio.gather(*tasks)
+            # Flatten all results
+            all_responses = []
+            for result in results:
+                all_responses.extend(result)
+            return all_responses
+        
+        try:
+            return asyncio.run(run_all_requests())
+        except RuntimeError:
+            # If asyncio.run fails, fallback to sequential sync requests
+            all_responses = []
+            for n_val in request_n_values:
+                request_kwargs = base_kwargs.copy()
+                request_kwargs["n"] = n_val
+                result = self._sync_generate_response(
+                    conversation_history,
+                    max_length,
+                    temperature,
+                    top_p,
+                    **request_kwargs,
+                )
+                all_responses.extend(result)
+            return all_responses
+    
+    async def _async_generate_response_with_client(
+        self,
+        async_client: AsyncOpenAI,
+        conversation_history: List[Dict[str, str]],
+        max_length: int = 512,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        **kwargs: Any,
+    ) -> List[Tuple[str, Optional[torch.Tensor]]]:
+        """Generate response asynchronously with a specific async client"""
+        # Prepare request args
+        request_params = {
+            "model": self.model_name,
+            "messages": self._format_messages(conversation_history),
+            "max_tokens": min(self.max_tokens, max_length),
+            "temperature": temperature,
+            "top_p": top_p,
+            **kwargs,
+        }
+
+        # Retry logic
+        for attempt in range(self.max_retries):
+            try:
+                start_time = time.time()
+
+                response = await async_client.chat.completions.create(
+                    **request_params
+                )
+
+                # Update statistics
+                self.request_count += 1
+                self.last_request_time = time.time() - start_time
+
+                if hasattr(response, "usage") and response.usage:
+                    self.total_tokens_used += response.usage.total_tokens
+
+                # Extract generated text - support multiple responses
+                if response.choices:
+                    responses = []
+                    for choice in response.choices:
+                        if choice.message and choice.message.content:
+                            responses.append((choice.message.content.strip(), None))
+                    
+                    if responses:
+                        return responses
+                    else:
+                        return [("No responses generated", None)]
+                else:
+                    return [("No response generated", None)]
+
+            except openai.RateLimitError as e:
+                if attempt < self.max_retries - 1:
+                    wait_time = 2**attempt
+                    print(f"Rate limit exceeded, waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
+                    continue
+                else:
+                    return [(f"Rate limit exceeded: {str(e)}", None)]
+
+            except openai.APITimeoutError as e:
+                if attempt < self.max_retries - 1:
+                    print(f"Request timeout, retrying... (attempt {attempt + 1})")
+                    continue
+                else:
+                    return [(f"Request timeout: {str(e)}", None)]
+
+            except openai.APIError as e:
+                if attempt < self.max_retries - 1:
+                    print(f"API error, retrying... (attempt {attempt + 1}): {str(e)}")
+                    await asyncio.sleep(1)
+                    continue
+                else:
+                    return [(f"API error: {str(e)}", None)]
+
+            except Exception as e:
+                return [(f"Unexpected error: {str(e)}", None)]
+
+        return [("Failed to generate response after all retries", None)]
 
     def _sync_generate_response(
         self,

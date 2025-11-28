@@ -254,17 +254,32 @@ class BeamSearchRollout(BaseRollout):
         num_turns: int = 1,
         responses_per_turn: int = 1,
         enable_thinking: bool = False,
-        **gen_kwargs: Any,
+        return_last_user: bool = False,
+        **rollout_kwargs: Any,
     ) -> List[DialogueNode]:
         """Batch rollout: 并行expand所有root_nodes，层层异步gather，每轮collect全部children为下一层batch，持续num_turns或全terminal。每层最多beam_width节点。返回每个root做完rollout后完整扩展的root树。"""
         current_nodes = root_nodes
-
+        # 当不要求最后一个为 user 时，保持下一步为 assistant 的角色一致性（与单例rollout逻辑一致）
+        if current_nodes:
+            if not return_last_user:
+                if all(n.role == "assistant" for n in current_nodes) and num_turns % 2 != 0:
+                    num_turns += 1
+                elif all(n.role == "user" for n in current_nodes) and num_turns % 2 == 0:
+                    num_turns += 1
+        gen_kwargs = {}
+        gen_kwargs.update(rollout_kwargs)
+        gen_kwargs.pop("propagation_gamma")
+        gen_kwargs.pop("reward_batch_limit")
+        
         async def _expand_or_pass(node: DialogueNode) -> List[DialogueNode]:
             if node.is_terminal:
                 return [node]
+            # 如果当前是 assistant，下一个是 user，一个 node 只采样一个 user 回答
+            # 如果当前是 user，下一个是 assistant，正常走（使用 responses_per_turn）
+            num_responses = 1 if node.role == "assistant" else responses_per_turn
             return await self.expand_node_async(
                 node,
-                num_responses=responses_per_turn,
+                num_responses=num_responses,
                 sampling=self.rollout_sampling,
                 enable_thinking=enable_thinking,
                 **gen_kwargs,

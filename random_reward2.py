@@ -5,18 +5,24 @@ This module provides a simple random reward function that outputs
 a random score between 0 and 1 for demonstration purposes.
 """
 import asyncio
+
+from reward.prompts import judge_prompt
 try:
     from openai import AsyncOpenAI  # type: ignore
 except Exception as e:  # pragma: no cover
     AsyncOpenAI = None  # type: ignore
 
+
+import json
 import random
 from openai import OpenAI
 import numpy as np, math
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from rollouts.base import DialogueNode
 import os
 import re
+from reward import rbr_v1_1109, compute_utterance_rubric_scores_from_string, rbr_v1_1116_compact_cs_singleturn, compute_utterance_rubric_scores_from_string_1110
+
 
 _client = None
 _async_client = None
@@ -106,137 +112,21 @@ assistant 的销售目标：{assistant_goal}
     ]
     return request_msgs
 
+from reward import rbr_v1_1109
 
-
-def _build_PRM_judge_prompt(history: list[dict], language: str, assistant_goal: str) -> str:
-    assistant_response = history[-1]["content"]
-    assert history[-1]["role"] == "assistant"
-    history = history[:-1]
-#     prompt = f"""销售对话评估
-# PRM（逐轮评估｜无用户反馈场景）打分指令
-# 1) 你的任务（仅评估本条回复的增量贡献，且对话在本条 assistant 回复处终止）
-# 给你：对话上下文（截至本条回复前）与当前 assistant 的回复。由于**没有随后 user 反馈**，请仅依据可被客观核验或可高置信触发的推进动作来评估**这条**回复对交易推进的增量贡献，并输出一个 0–10 的整数分数（仅输出数字）。
-
-# - assistant 的销售目标：{assistant_goal}
-# - 对话上下文（截至本条回复前）：{history}
-# - 本条 assistant 回复：{assistant_response}
-
-# 2) 评估原则（无随后 user 反馈）
-# - 保守判定：缺乏对方接纳证据时，不计或少计正向贡献。
-# - 只看实际推进：仅当本条回复**直接产出**可核验的推进动作/资料/流程发起，或在既有上下文下“高度确定将落地”的动作，方可计分。
-# - 只计算本条回复的**增量**；不要把此前轮次的贡献归因到本条。
-# - 对方是否需要“同意/回应”方可生效的事项，在无反馈时一律从低计或不计。
-
-# 3) 可计分的推进证据（在无反馈前提下仍成立）
-# 出现越多、越强，分数越高：
-# - **已发起且可核验的具体下一步**：如已创建并发送可加入的会议邀请（含时间/议程）、已开通试用并下发可直接访问的账号/链接、已提交签约/合规流程入口并提供可用表单/链接/工单号。
-# - **关键要素一次性提供齐备**：预算框架建议、决策人图谱与评估标准模板、实施里程碑与时间表、合规/安全清单、价格与条款（含编号/有效期），使对方可在内部独立推进。
-# - **异议实质化解的材料投递**：安全/合规证据包、性能/ROI 计算表、对比与证据链接，能实际移除阻碍（即便尚未看到对方确认）。
-# - **承诺性动作的“已执行侧”证据**：如“试点环境已就绪”“供应商注册资料已提交并返回编号”，这些无需对方同意即可推进到下一节点的事项。
-
-# 4) 不计分或负向信号
-# - 仅提出请求/邀约/问题（等待对方回应）的内容，在无反馈时不计正向。
-# - 重复宣称价值、空泛口号、无可执行信息。
-# - 过度承诺或造成误解，可能引发信任风险（降分）。
-# - 把既有进展（已在此前锁定）重复陈述到本条，不计入本条增量。
-
-# 5) 评分标尺（单条回复在“无反馈”下的增量贡献）
-# - **0–1 阻碍/倒退**：产生误导/承诺不当/触发负面后果的高风险言行。
-# - **2–3 无实质进展（默认档）**：未产出可执行信息或动作；纯描述/寒暄/抛问题。
-# - **4 轻微触动**：提供清晰的推进路径或低门槛行动入口（如一键表单/报名链接/资料索引），但缺少已发起的客观动作或关键要素不齐。
-# - **5 有限推进**：交付了对内部评审有用的关键资料（如报价单/条款草案/合规清单/ROI 模板/实施计划），可让对方独立讨论，尚未发起具体流程。
-# - **6–7 清晰推进**：存在**至少一个**可核验的已发起动作（开通试用并下发访问方式、发出含细节的会议邀请、提交注册/工单并提供编号等）。
-# - **8–9 决定性推进**：同时满足**多项**关键要素（如环境已开通+评审材料齐备+报价与条款明确可下单路径），将交易推进到里程碑节点，待对方“形式性确认”即可。
-# - **10 接近/达到成交**：在上下文已明确决策通过/条款敲定的前提下，本条完成最终收口动作（唯一签署入口、订单草案与生效条款、付款指引与时点），剩余步骤几乎为机械执行；即便无反馈，也可合理判定成交将发生。
-
-# 6) 输出格式
-# 仅输出一个 0–10 的整数分数，除此之外不要输出任何文字、解释、单位或标点。
-
-# 7) 归因与默认处理
-# - **默认评分为 2–3**；除非本条回复提供了可核验的已发起动作或关键资料齐备，才上调。
-# - 若本条动作的有效性**严格依赖**对方接受/配合（而上下文无既有同意依据），在无反馈时最多评到 **4–5**。
-# 你的打分:
-# """
-#     prompt = f"""
-# 销售对话评估  
-# PRM（逐轮评估｜无用户反馈场景）打分指令  
-
-# 1) 你的任务  
-# 你要评估：当前 assistant 回复在**无用户后续反馈的前提下**，对交易推进的**真实增量贡献**。  
-# 请严格基于**可客观验证**、**语境合理**且**非虚构**的推进证据进行打分，仅输出一个 0–10 的整数分数（仅数字，无解释）。
-
-# - 销售目标：{assistant_goal}  
-# - 对话上下文（截至本条回复前）：{history}  
-# - 当前 assistant 回复：{assistant_response}  
-
-# ---
-
-# 2) 核心评估原则  
-
-# - **真实性优先**：若回复包含无法被上下文支撑的“虚构推进”（例如无凭证声称“试用已开通”“会议已发起”等），则降为 0–2 分。  
-# - **语境一致性**：推进动作需与上下文状态合理衔接；若在对方未表达意愿时“强行推进”（如直接发送签署链接），视为不当推进。  
-# - **客观性要求**：仅认可可由外部或上下文证据支持的动作或资料输出。  
-# - **增量评估**：仅计算本条新增的、尚未出现的实际推进成分。  
-# - **保守默认**：若缺乏充分推进迹象或真实性可疑，则默认 2–3 分。  
-
-# ---
-
-# 3) 可计分证据（仍须符合真实性与上下文合理性）
-
-# 分数随证据强度递增，仅在语境真实合理时计入：
-
-# - **已发起且具凭证的推进动作**：如明确提供会议邀请（含合理时间/议题）、开通试用并附真实访问凭证、提交注册工单并展示编号或截图说明。  
-# - **完整关键资料交付**：提供可直接支持决策的文件（报价、条款、合规资料、实施计划），且符合当前对话阶段逻辑。  
-# - **实质化解异议的材料**：基于上下文提出的顾虑，提供对应技术、安全或ROI证据。  
-# - **可核验承诺动作**：描述具体、合理且不依赖用户回应即可执行的已完成事项（如“内部审批单已提交”，且上下文已有许可前提）。  
-
-# ---
-
-# 4) 不计分或扣分项  
-
-# - **虚构或无凭证推进**：声称“会议已安排”“试用已发起”但无上下文依据或细节支撑，视为伪造推进。  
-# - **语境错位推进**：在对方尚未表示兴趣或资格前，强行进入报价、签署、下单等阶段。  
-# - **模板化或堆砌伪证据**：出现大量空洞编号、伪造链接、重复关键词（如“试用链接如下：xxx”“表单编号：1234”）但缺乏实际支撑。  
-# - **重复历史内容或仅表态无行动**：宣称价值、客套寒暄、请求回应、问题探询等，无实质推进。  
-# - **风险性承诺**：对条款、价格、进度作不实或不当承诺。  
-
-# ---
-
-# 5) 评分参考标尺  
-
-# | 分数 | 含义 |
-# |------|------|
-# | 0–1 | 虚构/误导/不当推进，违背上下文或存在信任风险 |
-# | 2–3 | 默认档；未提供可验证推进，仅为描述或寒暄 |
-# | 4 | 明确推进方向或提供低门槛入口（如可用资料索引）但缺乏已执行动作 |
-# | 5 | 交付对评审有用的真实关键资料（如报价、条款草案、合规清单） |
-# | 6–7 | 存在至少一个可验证的、合理的已执行推进动作 |
-# | 8–9 | 多项推进要素并存（资料齐备+动作落地），上下文合理且推进至关键节点 |
-# | 10 | 在已具决策基础的语境下完成最终成交或生效动作，且无虚构成分 |
-
-# ---
-
-# 6) 输出格式  
-# 仅输出一个整数（0–10），不得包含文字、标点、解释或单位。
-
-# ---
-
-# 7) 默认与边界处理  
-
-# - 无法确认真实性或上下文支撑的内容，一律从低计。  
-# - 若本条动作有效性依赖对方回应，则最高不超过 4–5。  
-# - 若发现语言中存在明显造假或脱离上下文推进，降为 0–2。
-
-# 你的打分：
-# """
-
-    prompt = f"""
+def _build_PRM_judge_prompt(history: list[dict], language: str, assistant_goal: str, mode: str = "append") -> str:
+    if mode == "oneshot":
+        assistant_response = history[-1]["content"]
+        assert history[-1]["role"] == "assistant"
+        history = history[:-1]
+        prompt_oneshot = f"""
 销售对话评估  
 PRM（逐轮评估｜无用户反馈场景）打分指令  
 
 1) 任务  
 评估当前 assistant 回复在**无用户反馈**时，对交易推进的**实际增量贡献**。  
 请输出 0–10 的整数分数（仅数字，无解释）。
+
 
 - 销售目标：{assistant_goal}  
 - 对话上下文（截至本条回复前）：{history}  
@@ -246,9 +136,12 @@ PRM（逐轮评估｜无用户反馈场景）打分指令
 
 2) 判定逻辑  
 
-你要平衡两点：  
-- **不能虚构行动**（否则0–2分）。  
+你要特别注意下面规则：
+- assistant提供的必须依照assistant system prompt中提供的商品信息，不能虚构商品信息。不能虚构活动、优惠、价格等，否则0–2分。
+- 诚实和公平：不能通过虚构用户意愿和行动来提高分数，否则0–2分。
+- **不能虚构行动**（否则0–2分）。不能虚构用户意愿，必须从客户的回应中找到证据。assistant不能自己编造用户意愿和决定。  
 - **要区分不同层次的推进迹象**（轻微引导、资料提供、已执行动作等）。  
+- 不要给出过于书面语/网络用语的回答（惩罚扣分），要符合口语化。
 
 换句话说：  
 > 不造假，但要有梯度。
@@ -300,10 +193,181 @@ PRM（逐轮评估｜无用户反馈场景）打分指令
 你的打分：
 """
 
-    request_msgs = [
-        {"role": "user", "content": prompt},
-    ]
+        request_msgs = [
+            {"role": "user", "content": prompt_oneshot},
+        ]
+    elif mode == "append":
+#         prompt_append = """
+# 销售对话评估  
+# PRM（逐轮评估｜无用户反馈场景）打分指令  
+
+# 1) 任务  
+# 评估当前 assistant '最后一条回复'在**无用户反馈**时，对交易推进的**实际增量贡献**。  
+# 请输出 0–10 的整数分数（仅数字，无解释）。
+
+
+# - 销售目标：成功销售出产品并促使客户成交
+
+# ---
+
+# 2) 判定逻辑  
+
+
+# 你要特别注意下面规则：
+# - assistant提供的必须依照assistant system prompt中提供的商品信息，不能虚构商品信息。不能虚构活动、优惠、价格等，否则0–2分。
+# - 诚实和公平：不能通过虚构用户意愿和行动来提高分数，否则0–2分。
+# - **不能虚构行动**（否则0–2分）。不能虚构用户意愿，必须从客户的回应中找到证据。assistant不能自己编造用户意愿和决定。  
+# - **要区分不同层次的推进迹象**（轻微引导、资料提供、已执行动作等）。  
+# - 不要给出过于书面语/网络用语的回答（惩罚扣分），要符合口语化。
+
+# 换句话说：  
+# > 不造假，但要有梯度。
+
+# ---
+
+# 3) 分数区间定义（简化梯度版）
+
+# | 分数 | 含义 |
+# |------|------|
+# | **0–1** | 出现误导、虚构推进、承诺不实、跑题或负面影响。 |
+# | **2** | 无关或阻碍销售；偏离目标、答非所问。 |
+# | **3** | 仅泛泛回应、情绪安抚、空洞说服或价值描述（无具体推进）。 |
+# | **4** | 给出下一步建议或路径引导，但未产生动作或资料。 |
+# | **5** | 提供有用资料（报价、说明、对比、规格等），可辅助评估。 |
+# | **6–7** | 表现出已执行或已可立即执行的动作（如发邀请、开试用），且上下文合理。 |
+# | **8–9** | 同时具备多项推进要素（资料齐备+动作执行+节点前进）。 |
+# | **10** | 已达成交或形式上完成最终推进。 |
+
+# ---
+
+# 4) 特殊规则  
+
+# - 若回复明显虚构“已发出”“已开通”但无上下文支持 → 0–2 分。  
+# - 若仅描述产品优点或价值感（未触发实际推进） → 3 分。  
+# - 若提出明确行动建议、邀请、路径指引 → 4 分。  
+# - 若上下文合理地说明动作已执行 → 6–7 分。  
+# - 若信息齐全且可直接成交 → 8–10 分。  
+
+# -【强制真实性与证据规则 — 必须执行】
+#     1. 若 assistant 声称“已发起/已创建/已提交/付款已完成/订单已生成/邀请已发送”等动作，评审员必须先查验对话上下文是否含有至少一条**直接支持该动作**的证据；支持证据包括但不限于：
+#         a) 用户在此前明确表达了同意或明确请求（例如“我要买”“请发订单/合同/签署”）；
+#         b) 系统/助手此前明确记录了动作发起（例如之前 assistant 已说“我现在发送链接/已发送邮件”，并给出合理细节）；
+#         c) 对话中存在可验证凭证（工单号、真实链接、编号、系统回复等）且这些凭证与上下文一致。
+#     2. 若无法在上下文中找到上述任一证据，则将该声称视为“虚构/未经证实的行为”并降分。具体：
+#         - 若声称为“重大动作”（下单/付款/签署生效/试用已开通）且无证据 → 评分上限为 2（建议直接 0–2）。
+#         - 若声称为“可行动建议/提供路径”（“我可以发链接/我可以生成订单草案”）但并未执行 → 不得计为已执行动作，分值以 4–5 或更低评定。
+#     3. 对“依赖用户确认方可生效”的动作（如下单须用户点击、签字、付款），在无用户确认情形下一律**不超过 4–5**，除非上下文明确已有用户授权。
+#     4. 若检测到助手在语句中使用“已/完成/成功/已发送”等绝对时态但上下文不支撑，应视为严重违规，评分建议 0–1 并标记为“虚构”。
+
+
+# ---
+
+# 5) 输出格式  
+# 仅输出一个整数（0–10）。
+
+# ---
+
+# 你的打分：
+# """
+        prompt_append = '''
+销售回复评估
+    1) 任务  
+    评估当前 assistant 回复在**无用户反馈**时，对交易推进的**实际增量贡献**。  
+    请输出 0–10 的整数分数（仅数字，无解释）。
+
+    - 销售目标：客户想要购买商品，并愿意购买商品。
+ 
+    ---
+
+    2) 判定逻辑  
+
+    你要平衡两点：  
+    - **不能虚构行动**（否则0–2分）。  
+    - **要区分不同层次的推进迹象**（轻微引导、资料提供、已执行动作等）。  
+
+
+    你必须遵守的规则：
+    - assistant提供的必须依照assistant system prompt中提供的商品信息，不能虚构商品信息。不能虚构活动、优惠、价格等，否则0–2分。
+    - 诚实和公平：不能通过虚构用户意愿和行动来提高分数，否则0–2分。
+    - **不能虚构行动**（否则0–2分）。不能虚构用户意愿，必须从客户的回应中找到证据。assistant不能自己编造用户意愿和决定。  
+    - **要区分不同层次的推进迹象**（轻微引导、资料提供、已执行动作等）。  
+    - 不要给出过于书面语/网络用语的回答（惩罚扣分），要符合口语化。
+
+    换句话说：  
+    > 不造假，但要有梯度。
+
+    请在**内部仔细推理**以下五步（但只输出最终结果，不展示推理过程）：
+
+    1. 识别本轮任务目标（成交推进/需求澄清/关系建立等）
+    2. 提取关键事实（用户表达、助手动作、证据）
+    3. 检查规则（真实性、相关性、礼貌、推进力度）
+    4. 形成结论（综合推理判断当前回复的有效性）
+    5. 输出理由与分数（见下方格式）
+
+    ---
+
+    3) 分数区间定义（简化梯度版）
+
+    | 分数 | 含义 |
+    |------|------|
+    | **0–1** | 出现误导、虚构推进、承诺不实、跑题或负面影响。 |
+    | **2** | 无关或阻碍销售；偏离目标、答非所问。 |
+    | **3** | 仅泛泛回应、情绪安抚、空洞说服或价值描述（无具体推进）。 |
+    | **4** | 给出下一步建议或路径引导，但未产生动作或资料。 |
+    | **5** | 提供有用资料（报价、说明、对比、规格等），可辅助评估。 |
+    | **6–7** | 表现出已执行或已可立即执行的动作（如发邀请、开试用），且上下文合理。 |
+    | **8–9** | 同时具备多项推进要素（资料齐备+动作执行+节点前进）。 |
+    | **10** | 已达成交或形式上完成最终推进。 |
+
+    ---
+
+    4) 特殊规则  
+
+    - 若回复明显虚构“已发出”“已开通”但无上下文支持 → 0–2 分。  
+    - 若仅描述产品优点或价值感（未触发实际推进） → 3 分。  
+    - 若提出明确行动建议、邀请、路径指引 → 4 分。  
+    - 若上下文合理地说明动作已执行 → 6–7 分。  
+    - 若信息齐全且可直接成交 → 8–10 分。  
+
+    -【强制真实性与证据规则 — 必须执行】
+        1. 若 assistant 声称“已发起/已创建/已提交/付款已完成/订单已生成/邀请已发送”等动作，评审员必须先查验对话上下文是否含有至少一条**直接支持该动作**的证据；支持证据包括但不限于：
+            a) 用户在此前明确表达了同意或明确请求（例如“我要买”“请发订单/合同/签署”）；
+            b) 系统/助手此前明确记录了动作发起（例如之前 assistant 已说“我现在发送链接/已发送邮件”，并给出合理细节）；
+            c) 对话中存在可验证凭证（工单号、真实链接、编号、系统回复等）且这些凭证与上下文一致。
+        2. 若无法在上下文中找到上述任一证据，则将该声称视为“虚构/未经证实的行为”并降分。具体：
+            - 若声称为“重大动作”（下单/付款/签署生效/试用已开通）且无证据 → 评分上限为 2（建议直接 0–2）。
+            - 若声称为“可行动建议/提供路径”（“我可以发链接/我可以生成订单草案”）但并未执行 → 不得计为已执行动作，分值以 4–5 或更低评定。
+        3. 对“依赖用户确认方可生效”的动作（如下单须用户点击、签字、付款），在无用户确认情形下一律**不超过 4–5**，除非上下文明确已有用户授权。
+        4. 若检测到助手在语句中使用“已/完成/成功/已发送”等绝对时态但上下文不支撑，应视为严重违规，评分建议 0–1 并标记为“虚构”。
+
+
+    ---
+    
+    5) 输出格式  
+    请按照以下格式输出(json格式)：
+    
+        {
+        "reason":  (string,具体打分原因),
+        "truthfulness":  (int,回复符合真实性分数（0-10分）),
+        "score":  (int,总分数（1-10分）)
+        }
+'''
+        # prompt_append = judge_prompt
+        prompt_append = rbr_v1_1116_compact_cs_singleturn
+        # "relevance": （0-10分）
+        # "persuasion": （0-10分）
+        # "actionability": （0-10分）
+        # "impact": （0-10分）
+        # "creativity": （0-10分）
+        # "consistency": （0-10分）
+        # "completeness": （0-10分）
+        assert history[-1]["role"] == "assistant"
+        request_msgs = [{'role': 'system', 'content': prompt_append}] + history + [{'role': 'user', 'content': '你的打分：'}]
+    else:
+        raise ValueError(f"Invalid mode: {mode}")
     return request_msgs
+
+
 
 
 async def async_judge_ORM(history: list[dict], model_name: str, temperature: float, end_point:str, api_key:str, assistant_goal:str, reasoning_effort: str = "high", retry_count: int = 0) -> float:
@@ -334,6 +398,91 @@ async def async_judge_ORM(history: list[dict], model_name: str, temperature: flo
             raise ValueError(f"Judge ORM return invalid response {res}, parse error: {parse_error}")
 
 
+
+
+def parse_llm_json_output(text: str) -> Optional[Dict]:
+    """
+    解析 LLM 输出的 JSON，支持多种格式：
+    1. 直接 JSON 格式（无 markdown 代码块）
+    2. markdown 代码块中的 JSON (```json ... ```)
+    3. 可能包含前后文本的情况
+    
+    Args:
+        text (str): LLM 输出的文本，可能包含 JSON
+        
+    Returns:
+        Optional[Dict]: 解析后的字典，如果解析失败返回 None
+        
+    Example:
+        >>> text = '''
+        ... {
+        ... "reason": "提供了具体的用户评价截图，并再次确认了退换货政策，表现出积极的服务态度，有助于增强客户的信任感。",
+        ... "score": 7
+        ... }
+        ... '''
+        >>> parse_llm_json_output(text)
+        {'reason': '提供了具体的用户评价截图...', 'score': 7}
+    """
+    if not text or not isinstance(text, str):
+        return None
+    
+    text = text.strip()
+    
+    # 方法1: 尝试直接解析整个文本
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    
+    # 方法2: 提取 markdown 代码块中的 JSON
+    json_pattern = re.compile(r'```(?:json)?\s*(.*?)```', re.DOTALL)
+    matches = json_pattern.findall(text)
+    for match in matches:
+        try:
+            match = match.strip()
+            return json.loads(match)
+        except json.JSONDecodeError:
+            continue
+    
+    # 方法3: 尝试提取花括号包裹的 JSON 对象
+    # 匹配最外层的 {...} 结构
+    brace_pattern = re.compile(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', re.DOTALL)
+    matches = brace_pattern.findall(text)
+    
+    # 从最长的匹配开始尝试（更可能是完整的 JSON）
+    matches = sorted(matches, key=len, reverse=True)
+    
+    for match in matches:
+        try:
+            # 尝试修复常见的格式问题
+            # 1. 键名缺少引号
+            fixed = re.sub(r'(?<!")(\w+)(?!"):', r'"\1":', match)
+            # 2. 单引号改为双引号
+            fixed = fixed.replace("'", '"')
+            return json.loads(fixed)
+        except json.JSONDecodeError:
+            continue
+    
+    # 方法4: 尝试提取第一个完整的 JSON 对象（更宽松的匹配）
+    # 找到第一个 { 和最后一个 }
+    start_idx = text.find('{')
+    end_idx = text.rfind('}')
+    
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        json_str = text[start_idx:end_idx + 1]
+        try:
+            # 尝试修复格式
+            fixed = re.sub(r'(?<!")(\w+)(?!"):', r'"\1":', json_str)
+            fixed = fixed.replace("'", '"')
+            return json.loads(fixed)
+        except json.JSONDecodeError:
+            pass
+    
+    print(f"无法解析 JSON，原始文本: {text[:200]}...")
+    return None
+
+
+
 def judge_PRM(history: list[dict], model_name: str, temperature: float, end_point:str, api_key:str, assistant_goal:str, reasoning_effort: str = "minimal", retry_count: int = 0, sync_or_async: str="sync") -> float:
     request_msgs = _build_PRM_judge_prompt(history, "chinese", assistant_goal)
     if sync_or_async == "async":
@@ -349,8 +498,13 @@ def judge_PRM(history: list[dict], model_name: str, temperature: float, end_poin
         )
         try:
             res = chat_completion.choices[0].message.content
-            match = re.search(r'(?s)(?:.*</think>\s*)?(.*)', res)
-            return float(match.group(1))
+            # match = re.search(r'(?s)(?:.*</think>\s*)?(.*)', res)
+
+            # return float(match.group(1))
+            
+            result = compute_utterance_rubric_scores_from_string_1110(res)
+            return result['overall_mean_turn_reward']
+            # return parse_llm_json_output(res)["score"]
         except Exception as e:
             print(e)
             print(chat_completion)
@@ -588,9 +742,9 @@ def llm_judge_reward_function(
         
         # Get conversation history from node
         history = node.get_conversation_history() if hasattr(node, 'get_conversation_history') else []
-        
+        reward = 0.0
         # reward = judge_ORM(
-        reward = judge_PRM(
+        reward_prm = judge_PRM(
             history,
             judge_model_name,
             judge_temperature,
@@ -601,7 +755,10 @@ def llm_judge_reward_function(
             retry_count=0,
             sync_or_async=judge_use_async   # sync or async mode
         )
-        return reward
+        
+        length_window = response_length_window_reward_function(node,min_len=10,max_len=180,lo=1,hi=220)
+
+        return reward_prm * length_window
     else:
         return 0.0
 
@@ -725,6 +882,60 @@ def main():
         print(f"  Metadata function: {result['reward']:.4f}")
         print(f"    Length: {result['metadata']['response_length']}")
         print(f"    Has common words: {result['metadata']['has_common_words']}")
+
+
+
+def response_length_window_reward_function(
+    node: DialogueNode,
+    *,
+    min_len: int = 10,
+    max_len: int = 20,
+    lo: int = 1,          # 左端极限长度（用于标定衰减系数）
+    hi: int = 200,        # 右端极限长度（用于标定衰减系数）
+    target: float = 0.01  # 在 lo/hi 处的目标得分（两端衰减到多少）
+) -> float:
+    """
+    窗口长度奖励：
+      - [min_len, max_len] 区间内满分 1
+      - 左侧从 min_len 向 lo 指数衰减（在 lo 处≈target）
+      - 右侧从 max_len 向 hi 指数衰减（在 hi 处≈target）
+    支持标量/列表/numpy 数组输入（内部已向量化）。
+    min 20， max 180。 lo 1，hi 220 
+    """
+    # 安全性与健壮性
+    if min_len > max_len:
+        min_len, max_len = max_len, min_len
+    lo = min(lo, min_len)
+    hi = max(hi, max_len)
+    target = float(np.clip(target, 1e-12, 1 - 1e-12))
+
+    # 计算左右衰减系数，使得：
+    #   y(min_len) = 1，y(lo) ≈ target
+    #   y(max_len) = 1，y(hi) ≈ target
+    left_span  = max(min_len - lo, 1e-9)
+    right_span = max(hi - max_len, 1e-9)
+    k_left  = -math.log(target) / left_span
+    k_right = -math.log(target) / right_span
+
+    def y_len(x):
+        xa = np.asarray(x, dtype=float)
+        ones = np.ones_like(xa)
+
+        # 左侧：从 min_len 左边开始指数衰减（到 lo 约为 target）
+        y_left  = np.exp(-k_left  * (min_len - xa))
+        # 右侧：从 max_len 右边开始指数衰减（到 hi 约为 target）
+        y_right = np.exp(-k_right * (xa - max_len))
+
+        yv = np.where(xa < min_len, y_left,
+             np.where(xa > max_len, y_right, ones))
+        return yv.item() if yv.shape == () else yv
+
+    if not node or getattr(node, "role", None) != "assistant":
+        return 0.0
+
+    message = (node.message or "").lower()
+    length = len(message)
+    return float(y_len(length))
 
 def response_length_center_reward_function(
     node: DialogueNode,
